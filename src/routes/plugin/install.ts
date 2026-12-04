@@ -26,7 +26,10 @@ export default router.post(
       // ★ 一致性保证：装完触发 esbuild 现编 + 清 entryModuleCache（同 CLI 装）
       //   失败仅警告，不阻塞安装成功状态
       try {
-        const consistency = await ensureEntryConsistency(userId, result.dir || "", {
+        // ★ fix（2026-12-04）：原写 result.dir 在 InstallPluginResult 上不存在（字段是 dirName），
+        //   运行时恒为 undefined||"" → ensureEntryConsistency 收到空 pluginId → 恒走「跳过」分支，
+        //   HTTP 安装插件的 esbuild 现编+清缓存一致性保证一直静默失效。
+        const consistency = await ensureEntryConsistency(userId, result.dirName || result.pluginId, {
           reason: "http:/plugin/install",
         });
         (result as any).consistency = consistency;
