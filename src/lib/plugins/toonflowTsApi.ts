@@ -21,7 +21,7 @@ import {
   listPluginDataKeys,
   removePluginData,
 } from "@/lib/plugins/PluginSessionDataService";
-import { runPluginAgent } from "@/lib/plugins/PluginAgentRunner";
+import { runPluginAiChannel } from "@/lib/plugins/PluginAiChannel";
 
 export interface ToonflowTsApiScope {
   userId: number;
@@ -77,7 +77,7 @@ export function buildToonflowTsApi(scope: ToonflowTsApiScope): ToonflowTsApi {
     },
     agent: {
       run: (agentName: string, input: Record<string, unknown>, aiConfigKey?: string) =>
-        runPluginAgent(agentName, (input || {}) as any, aiConfigKey),
+        runPluginAiChannel((input || {}) as any, aiConfigKey, agentName),
     },
   };
 }

@@ -4,16 +4,16 @@
  * 用途：dev-host 拟真宿主桩（`npm run debug -- --story xxx --conn`）跑在浏览器里，
  *   自身没有 LLM 通道，必须让后端代跑插件 agent，才能验证「安装后由插件 entry.ts
  *   通过 ctx.tsApi.agent.run 直连大模型」的同一条链路。
- *   与安装后路径同源：都走 runPluginAgent（提示词 + u.ai.text.invoke）。
+ *   整改后走通用 PluginAiChannel（按 input 契约路由 text/image，宿主不认识插件业务）。
  *
- * 入参：{ agentName, input, aiConfigKey? }
+ * 入参：{ agentName, input, aiConfigKey? }   // agentName 仅日志标识
  * 出参：{ code:200, data:{ ok, output, error } }
  */
 import express from "express";
 import { z } from "zod";
 import { validateFields } from "@/middleware/middleware";
 import { error, success } from "@/lib/responseFormat";
-import { runPluginAgent } from "@/lib/plugins/PluginAgentRunner";
+import { runPluginAiChannel } from "@/lib/plugins/PluginAiChannel";
 
 const router = express.Router();
 
@@ -31,10 +31,10 @@ export default router.post(
       aiConfigKey?: string;
     };
     try {
-      const r = await runPluginAgent(
-        agentName,
+      const r = await runPluginAiChannel(
         (input || {}) as any,
-        aiConfigKey || "storyMiniGameModel"
+        aiConfigKey || "storyMiniGameModel",
+        agentName,
       );
       res.status(200).send(success(r));
     } catch (e: unknown) {
