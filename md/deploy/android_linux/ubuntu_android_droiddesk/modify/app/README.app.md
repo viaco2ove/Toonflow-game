@@ -149,7 +149,7 @@ git clean -fd
 cd /opt/toonflow/toonflow-game-app                                                                                                                                     
 rm -rf node_modules                                                                                                   
 yarn cache clean                                      
-rm -rf package-lock.json                                                                                                                   
+rm -rf package-lock.json                                                                                 
 yarn install  --frozen-lockfile --ignore-engines
 yarn build
 tower-pm2 stop toonflow-game

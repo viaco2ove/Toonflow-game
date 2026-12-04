@@ -243,6 +243,7 @@ def build_app_project_command() -> str:
         f"cd {safe_dir} && "
         # ========== 修复：强制删除旧build文件夹，解决后端旧代码问题 ==========
         "rm -rf build && "
+        "rm -rf package-lock.json && "
         "yarn install --frozen-lockfile --ignore-engines 2>&1 && "
         "NODE_ENV=prod PREFER_PROCESS_ENV=1 yarn build 2>&1"
     )
@@ -253,6 +254,7 @@ def build_faster_app_project_command() -> str:
         "set -e; "
         f'echo "[deploy] 清理旧构建产物..." && '
         f"cd {safe_dir} && "
+        "rm -rf package-lock.json && "
         "yarn install  --frozen-lockfile --ignore-engines 2>&1 && "
          "NODE_ENV=prod PREFER_PROCESS_ENV=1 yarn build 2>&1"
     )
@@ -310,6 +312,7 @@ def deploy_current_app() -> str:
         'git pull --ff-only origin "$current_branch" 2>&1 && '
         # 清理旧build
         "rm -rf build && "
+        "rm -rf package-lock.json && "
         "yarn install --frozen-lockfile --ignore-engines 2>&1 && "
         "NODE_ENV=prod PREFER_PROCESS_ENV=1 yarn build 2>&1 && "
         f"tower-pm2 restart {shlex.quote(APP_NAME)} --update-env 2>&1 && tower-pm2 save 2>&1"
@@ -563,7 +566,7 @@ def home(request: Request, token: str = ""):
     <html>
     <head>
       <meta charset="utf-8">
-      <title>Toonflow 管理页</title>
+      <title>Toonflow 管理页 V 1.0.1</title>
       <style>
         :root {{--bg:#f4f7fb;--panel:#fff;--text:#172033;--muted:#60708f;--border:#dbe4f0;--success:#16a34a;--warn:#d97706;--danger:#dc2626;}}
         *{{box-sizing:border-box}}
@@ -598,7 +601,7 @@ def home(request: Request, token: str = ""):
     </head>
     <body>
       <div class="page">
-        <div class="hero"><h1>Toonflow 管理页</h1><p>目录：{APP_DIR}<br>端口：后端{APP_PORT} | Web{WEB_PORT}</p></div>
+        <div class="hero"><h1>Toonflow 管理页 V 1.0.1</h1><p>目录：{APP_DIR}<br>端口：后端{APP_PORT} | Web{WEB_PORT}</p></div>
         <div class="status-grid">
           {status_card("tower-pm2进程", f"名称：{APP_NAME}", tower_pm2_label, tower_pm2_kind)}
           {status_card("Nginx", "Web服务", nginx_label, nginx_kind)}
