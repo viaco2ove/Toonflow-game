@@ -1,0 +1,37 @@
+%% Toonflow-Game 全家桶 · 系统架构图（Mermaid 源码）
+%% 生成：2026-12-05 · 依据各项目 README / package.json 实测绘制
+%% 渲染方式：Mermaid Live Editor / Typora / 飞书文档 / VS Code Mermaid 插件
+flowchart TB
+    %% ========== 客户端层 ==========
+    subgraph CLIENT["🖥️ 客户端层 CLIENT"]
+        WEB["Toonflow-game-web<br/>Vue 3 + TypeScript + Vite<br/>Electron 桌面打包 NSIS · Win/Linux<br/>主页/故事大厅/创建故事/游玩<br/>localhost:5173"]
+        H5["Toonflow-game-android-h5<br/>Vue 3 H5 + Android WebView<br/>Gradle 打包 APK（内嵌 H5 dist）<br/>设置页可配置后端地址"]
+        FIGHT["Toon-Fighting-web（格斗终端）<br/>Ikemen GO MUGEN → WebAssembly<br/>Vue3 webapp + serve.cjs 静态服务器/BFF<br/>vfs.js 虚拟文件系统懒加载角色包<br/>端口 8100"]
+    end
+
+    %% ========== 后端核心 ==========
+    subgraph BACKEND["⚙️ 后端核心 BACKEND"]
+        APP["toonflow-game-app · 核心后端 v1.0.38<br/>Node.js + TypeScript tsx · Electron GUI/CLI 双模式<br/>端口 60002<br/>Knex + SQLite db.sqlite<br/>持久化：世界观/角色/章节/会话/消息<br/>LLM 驱动多角色沉浸式 AI 故事游戏引擎<br/>REST：getWorld·saveChapter·startSession·addMessage…<br/>插件系统 /plugin/install（base64 免落盘）<br/>前身 Toonflow = AI 短剧工厂（残留功能）"]
+        LLM["🤖 大模型 API<br/>剧本生成 / 剧情推进 / 角色扮演<br/>触发小游戏事件"]
+    end
+
+    %% ========== 插件生态 ==========
+    subgraph PLUGIN["🧩 插件生态 PLUGIN"]
+        CLI["toonflow-game-plugins · Python CLI<br/>toon_plugins<br/>插件目录 → zip → base64 直传<br/>--install-all 批量 · .tpg 离线包<br/>.env 读取服务地址与 JWT Token"]
+        MINIGAME["野外生存小游戏 v1.0.0<br/>Canvas 俯视冒险<br/>仿魔兽争霸地图编辑器"]
+    end
+
+    %% ========== 独立基建 ==========
+    subgraph INFRA["📱 独立基建 INFRA"]
+        DROID["DroidDesk（TermuxPilot/android）<br/>Android 原生 Linux 桌面 · GPL-3.0<br/>Termux + Termux:X11 + XFCE/LXQt/KDE<br/>Root: chroot Ubuntu · 非 Root: 私有 userspace<br/>Adreno GPU Turnip/Zink 硬件加速<br/>可承载全家桶开发/运行环境"]
+    end
+
+    %% ========== 关系连线 ==========
+    WEB -->|"REST /project /user /game"| APP
+    H5 -->|"默认 http://127.0.0.1:60002"| APP
+    FIGHT -->|"serve.cjs BFF 代理 --conn<br/>--story 选定故事开局"| APP
+    CLI -->|"/plugin/install<br/>JWT admin userId=1"| APP
+    MINIGAME -.打包安装.-> CLI
+    APP -.加载运行.-> MINIGAME
+    APP <--> LLM
+    APP -.格斗故事联动.-> FIGHT

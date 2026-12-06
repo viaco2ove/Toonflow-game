@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Toonflow-Game 全家桶架构图 · Mermaid 版</title>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+<style>
+  body{font-family:"Microsoft YaHei",sans-serif;background:#f8fafc;margin:24px;}
+  h1{color:#0f172a;}
+  .note{color:#64748b;font-size:13px;}
+</style>
+</head>
+<body>
+<h1>Toonflow-Game 全家桶 · 系统架构图（Mermaid 版）</h1>
+<p class="note">生成时间：2026-12-05 · 来源：各项目 README / package.json 实测</p>
+
+<pre class="mermaid">
+flowchart TB
+    subgraph CLIENT["🖥️ 客户端层"]
+        WEB["Toonflow-game-web<br/>Vue3 + Vite + TS<br/>Electron 桌面打包 (NSIS)<br/>localhost:5173"]
+        H5["Toonflow-game-android-h5<br/>Vue3 H5 + Android WebView<br/>打包 APK (Gradle)"]
+        FIGHT["Toon-Fighting-web<br/>Ikemen GO (MUGEN) → WASM<br/>Vue3 webapp + serve.cjs BFF<br/>端口 8100"]
+    end
+
+    subgraph BACKEND["⚙️ 后端服务"]
+        APP["toonflow-game-app（核心后端 v1.0.38）<br/>Node.js + TypeScript (tsx)<br/>Electron GUI 模式 / CLI 模式<br/>端口 60002<br/>Knex + SQLite (db.sqlite)<br/>LLM 驱动 AI 故事游戏引擎<br/>（前身 Toonflow = AI 短剧工厂，残留功能）"]
+    end
+
+    subgraph PLUGIN["🧩 插件生态"]
+        CLI["toonflow-game-plugins<br/>Python CLI (toon_plugins)<br/>插件目录 → zip → base64"]
+        MINIGAME["野外生存插件<br/>Canvas 俯视冒险小游戏<br/>仿魔兽争霸地图编辑器"]
+        FIGHTBACK["格斗故事联动<br/>--story 末世选择… --conn"]
+    end
+
+    subgraph INFRA["📱 独立基建项目"]
+        DROID["DroidDesk (TermuxPilot)<br/>Android 上跑原生 Linux 桌面<br/>Termux + Termux:X11 + XFCE<br/>可承载开发/运行环境"]
+    end
+
+    LLM["🤖 大模型 API<br/>剧本/剧情/角色生成"]
+
+    WEB -->|"REST /project /user /game<br/>getWorld·saveChapter·startSession…<br/>HTTP API"| APP
+    H5 -->|"默认 http://127.0.0.1:60002"| APP
+    FIGHT -->|"serve.cjs BFF 代理 --conn<br/>选故事启动对局"| APP
+    CLI -->|"/plugin/install<br/>JWT (admin userId=1)"| APP
+    MINIGAME -.打包安装.-> CLI
+    FIGHTBACK -.故事驱动对局.-> APP
+    APP --> LLM
+    APP -.加载运行.-> MINIGAME
+</pre>
+
+<script>mermaid.initialize({startOnLoad:true, theme:'default', flowchart:{curve:'basis'}});</script>
+</body>
+</html>

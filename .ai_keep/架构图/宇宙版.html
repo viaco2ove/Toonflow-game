@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>宇宙版</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;}
+  body{font-family:"Microsoft YaHei",sans-serif;width:1600px;height:1200px;overflow:hidden;position:relative;
+    background:#060b1e url("assets/宇宙版/bg-starfield.png") center/cover no-repeat;}
+  .stage{position:relative;width:1600px;height:1200px;}
+
+  /* 组件文字标记：每个组件独立主题色 */
+  .label{position:absolute;transform:translate(-50%,-50%);z-index:7;text-align:center;pointer-events:none;}
+  .label .name{display:inline-block;font-size:18px;font-weight:700;letter-spacing:2px;color:var(--c);
+    text-shadow:0 0 12px var(--c),0 2px 6px rgba(0,0,0,.95);}
+  .label .tech{display:block;font-size:11.5px;color:#d5e1f5;margin-top:3px;letter-spacing:1px;
+    text-shadow:0 1px 4px rgba(0,0,0,.95);}
+  .label.star-label .name{font-size:23px;color:#fff4d6;text-shadow:0 0 14px rgba(255,209,102,1),0 2px 6px rgba(0,0,0,.95);}
+  .label.star-label .tech{font-size:12.5px;color:#ffd166;}
+
+  /* 轨道/连线 */
+  svg.lines{position:absolute;inset:0;z-index:5;}
+
+  /* 恒星 */
+  .star{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:510px;height:510px;z-index:4;
+    filter:drop-shadow(0 0 90px rgba(255,180,80,.85));}
+  .star img{width:100%;height:100%;object-fit:contain;}
+
+  /* 行星 + 卫星 */
+  .planet{position:absolute;transform:translate(-50%,-50%);z-index:3;}
+  .planet img{width:100%;height:100%;object-fit:contain;filter:drop-shadow(0 0 24px var(--glow));}
+  .planet .moon{position:absolute;border-radius:50%;background:radial-gradient(circle at 32% 30%,#f1f5f9,#94a3b8);
+    box-shadow:0 0 10px rgba(255,255,255,.85),inset -3px -3px 5px rgba(0,0,0,.4);}
+  .planet .mo1{width:20px;height:20px;top:3px;left:16%;}
+  .planet .mo2{width:13px;height:13px;bottom:7px;right:14%;}
+
+  /* 内轨道三颗 */
+  .pl-web{left:440px;top:420px;width:150px;height:150px;--glow:rgba(34,211,238,.65);}
+  .pl-apk{left:1160px;top:420px;width:150px;height:150px;--glow:rgba(45,212,191,.65);}
+  .pl-h5{left:800px;top:880px;width:120px;height:120px;--glow:rgba(52,211,153,.65);}
+
+  /* 外轨道三颗 */
+  .pl-electron{left:300px;top:280px;width:190px;height:190px;--glow:rgba(255,138,61,.6);}
+  .pl-fight{left:300px;top:800px;width:180px;height:180px;--glow:rgba(255,61,154,.6);}
+  .pl-plugin{left:1300px;top:800px;width:180px;height:180px;--glow:rgba(251,191,36,.6);}
+
+  /* 组件主题色 */
+  .lb-web{--c:#22d3ee;}
+  .lb-apk{--c:#2dd4bf;}
+  .lb-h5{--c:#34d399;}
+  .lb-electron{--c:#ff8a3d;}
+  .lb-fight{--c:#ff3d9a;}
+  .lb-plugin{--c:#fbbf24;}
+</style>
+</head>
+<body>
+  <div class="stage">
+    <!-- 星轨连线：每条用组件主题色，加发光滤镜；起于恒星边缘，止于行星边缘 -->
+    <svg class="lines" viewBox="0 0 1600 1200" fill="none">
+      <defs>
+        <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+          <feGaussianBlur stdDeviation="2.2" result="b"/>
+          <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+        </filter>
+      </defs>
+      <!-- 桌面安装端 橙：绕开 Web 行星，走左侧外弧 -->
+      <g filter="url(#glow)" stroke="#ff8a3d" stroke-width="3" stroke-dasharray="1 14" stroke-linecap="round">
+        <path d="M 640 430 Q 380 380 320 375"/>
+      </g>
+      <!-- Web 前端 青 -->
+      <g filter="url(#glow)" stroke="#22d3ee" stroke-width="3" stroke-dasharray="1 14" stroke-linecap="round">
+        <line x1="660" y1="660" x2="500" y2="485"/>
+      </g>
+      <!-- Android APK 青绿 -->
+      <g filter="url(#glow)" stroke="#2dd4bf" stroke-width="3" stroke-dasharray="1 14" stroke-linecap="round">
+        <line x1="960" y1="655" x2="1095" y2="490"/>
+      </g>
+      <!-- 格斗终端 品红 -->
+      <g filter="url(#glow)" stroke="#ff3d9a" stroke-width="3" stroke-dasharray="1 14" stroke-linecap="round">
+        <line x1="650" y1="745" x2="375" y2="770"/>
+      </g>
+      <!-- 移动 H5 绿 -->
+      <g filter="url(#glow)" stroke="#34d399" stroke-width="3" stroke-dasharray="1 14" stroke-linecap="round">
+        <line x1="800" y1="870" x2="800" y2="818"/>
+      </g>
+      <!-- 插件生态 金 -->
+      <g filter="url(#glow)" stroke="#fbbf24" stroke-width="3" stroke-dasharray="1 14" stroke-linecap="round">
+        <line x1="955" y1="735" x2="1218" y2="773"/>
+      </g>
+      <!-- 每条线终点星珠（同色发光） -->
+      <g filter="url(#glow)">
+        <circle cx="320" cy="375" r="5" fill="#ff8a3d"/>
+        <circle cx="500" cy="485" r="5" fill="#22d3ee"/>
+        <circle cx="1095" cy="490" r="5" fill="#2dd4bf"/>
+        <circle cx="375" cy="770" r="5" fill="#ff3d9a"/>
+        <circle cx="800" cy="818" r="5" fill="#34d399"/>
+        <circle cx="1218" cy="773" r="5" fill="#fbbf24"/>
+      </g>
+    </svg>
+
+    <!-- 恒星 -->
+    <div class="star"><img src="assets/宇宙版/star-恒星.png" alt=""></div>
+    <div class="label star-label" style="left:800px;top:288px;"><span class="name">toonflow-game-app</span><span class="tech">核心后端 v1.0.38 · :60002 · LLM 驱动 AI 故事引擎</span></div>
+
+    <!-- 内轨道 -->
+    <div class="planet pl-web"><img src="assets/宇宙版/planet-青色类地.png" alt=""><div class="moon mo1"></div></div>
+    <div class="label lb-web" style="left:440px;top:545px;"><span class="name">Web 前端</span><span class="tech">Vue 3 + Vite · 5173 · REST 直调</span></div>
+    <div class="planet pl-apk"><img src="assets/宇宙版/planet-青绿宝石.png" alt=""><div class="moon mo1"></div></div>
+    <div class="label lb-apk" style="left:1300px;top:405px;"><span class="name">Android APK</span><span class="tech">WebView + Gradle · 内嵌 H5 dist</span></div>
+    <div class="planet pl-h5"><img src="assets/宇宙版/planet-绿色翡翠.png" alt=""><div class="moon mo1"></div></div>
+    <div class="label lb-h5" style="left:800px;top:975px;"><span class="name">移动 H5</span><span class="tech">Vue 3 H5 · 响应式 · 127.0.0.1:60002</span></div>
+
+    <!-- 外轨道 -->
+    <div class="planet pl-electron"><img src="assets/宇宙版/planet-橙色气态.png" alt=""><div class="moon mo1"></div></div>
+    <div class="label lb-electron" style="left:300px;top:158px;"><span class="name">桌面安装端</span><span class="tech">Electron + NSIS · Win/Linux</span></div>
+    <div class="planet pl-fight"><img src="assets/宇宙版/planet-品红战星.png" alt=""><div class="moon mo1"></div><div class="moon mo2"></div></div>
+    <div class="label lb-fight" style="left:300px;top:925px;"><span class="name">格斗对局终端</span><span class="tech">Ikemen GO WASM · --story --conn</span></div>
+    <div class="planet pl-plugin"><img src="assets/宇宙版/planet-金星环带.png" alt=""><div class="moon mo2"></div></div>
+    <div class="label lb-plugin" style="left:1300px;top:925px;"><span class="name">插件生态</span><span class="tech">Python CLI · zip→base64 · /plugin/install</span></div>
+  </div>
+</body>
+</html>
