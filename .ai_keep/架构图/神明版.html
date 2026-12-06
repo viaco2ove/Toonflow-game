@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>神明版</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;}
+  body{font-family:"Microsoft YaHei",sans-serif;width:1600px;height:1200px;overflow:hidden;position:relative;
+    background:#0a0510 url("assets/神明版/bg-temple.png") center/cover no-repeat;}
+  .stage{position:relative;width:1600px;height:1200px;}
+
+  .label{position:absolute;transform:translate(-50%,-50%);z-index:7;text-align:center;pointer-events:none;}
+  .label .name{display:inline-block;font-size:18px;font-weight:700;letter-spacing:2px;color:var(--c);
+    text-shadow:0 0 12px var(--c),0 2px 6px rgba(0,0,0,.95);}
+  .label .tech{display:block;font-size:11.5px;color:#e6d9f5;margin-top:3px;letter-spacing:1px;
+    text-shadow:0 1px 4px rgba(0,0,0,.95);}
+  .label.deity-label .name{font-size:24px;color:#ffe9c2;text-shadow:0 0 16px rgba(255,190,90,1),0 2px 6px rgba(0,0,0,.95);}
+  .label.deity-label .tech{font-size:12.5px;color:#ffd166;}
+
+  svg.lines{position:absolute;inset:0;z-index:5;}
+
+  /* 神明本体 */
+  .deity{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:540px;height:540px;z-index:4;
+    filter:drop-shadow(0 0 100px rgba(255,120,80,.55));}
+  .deity img{width:100%;height:100%;object-fit:contain;}
+
+  /* 造物 */
+  .relic{position:absolute;transform:translate(-50%,-50%);z-index:3;}
+  .relic img{width:100%;height:100%;object-fit:contain;filter:drop-shadow(0 0 24px var(--glow));}
+
+  .rl-electron{left:290px;top:270px;width:180px;height:180px;--glow:rgba(255,138,61,.6);}
+  .rl-web{left:300px;top:570px;width:170px;height:190px;--glow:rgba(34,211,238,.6);}
+  .rl-fight{left:300px;top:880px;width:190px;height:190px;--glow:rgba(255,61,154,.6);}
+  .rl-apk{left:1310px;top:270px;width:170px;height:190px;--glow:rgba(45,212,191,.6);}
+  .rl-h5{left:1310px;top:570px;width:160px;height:170px;--glow:rgba(52,211,153,.6);}
+  .rl-plugin{left:1310px;top:880px;width:190px;height:190px;--glow:rgba(251,191,36,.6);}
+
+  .lb-web{--c:#22d3ee;}
+  .lb-apk{--c:#2dd4bf;}
+  .lb-h5{--c:#34d399;}
+  .lb-electron{--c:#ff8a3d;}
+  .lb-fight{--c:#ff3d9a;}
+  .lb-plugin{--c:#fbbf24;}
+</style>
+</head>
+<body>
+  <div class="stage">
+    <svg class="lines" viewBox="0 0 1600 1200" fill="none">
+      <defs>
+        <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+          <feGaussianBlur stdDeviation="2.4" result="b"/>
+          <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+        </filter>
+      </defs>
+      <!-- 桌面安装端 橙 -->
+      <g filter="url(#glow)" stroke="#ff8a3d" stroke-width="3" stroke-dasharray="1 14" stroke-linecap="round">
+        <path d="M 650 470 Q 430 380 360 330"/>
+      </g>
+      <!-- Web 前端 青 -->
+      <g filter="url(#glow)" stroke="#22d3ee" stroke-width="3" stroke-dasharray="1 14" stroke-linecap="round">
+        <line x1="635" y1="600" x2="380" y2="570"/>
+      </g>
+      <!-- 格斗终端 品红：绕左下暗区外弧，白衬底 + 品红点线双层 -->
+      <g filter="url(#glow)" stroke="#ffffff" stroke-opacity=".3" stroke-width="7" stroke-linecap="round">
+        <path d="M 620 770 Q 280 1000 350 900"/>
+      </g>
+      <g filter="url(#glow)" stroke="#ff5db1" stroke-width="3.5" stroke-dasharray="1 12" stroke-linecap="round">
+        <path d="M 620 770 Q 280 1000 350 900"/>
+      </g>
+      <!-- Android APK 青绿 -->
+      <g filter="url(#glow)" stroke="#2dd4bf" stroke-width="3" stroke-dasharray="1 14" stroke-linecap="round">
+        <path d="M 950 470 Q 1170 380 1240 330"/>
+      </g>
+      <!-- 移动 H5 绿 -->
+      <g filter="url(#glow)" stroke="#34d399" stroke-width="3" stroke-dasharray="1 14" stroke-linecap="round">
+        <line x1="965" y1="600" x2="1230" y2="570"/>
+      </g>
+      <!-- 插件生态 金 -->
+      <g filter="url(#glow)" stroke="#fbbf24" stroke-width="3" stroke-dasharray="1 14" stroke-linecap="round">
+        <line x1="950" y1="730" x2="1230" y2="860"/>
+      </g>
+      <!-- 终点星珠 -->
+      <g filter="url(#glow)">
+        <circle cx="360" cy="330" r="5" fill="#ff8a3d"/>
+        <circle cx="380" cy="570" r="5" fill="#22d3ee"/>
+        <circle cx="350" cy="900" r="6" fill="#ff5db1"/>
+        <circle cx="1240" cy="330" r="5" fill="#2dd4bf"/>
+        <circle cx="1230" cy="570" r="5" fill="#34d399"/>
+        <circle cx="1230" cy="860" r="5" fill="#fbbf24"/>
+      </g>
+    </svg>
+
+    <!-- 神明本体 -->
+    <div class="deity"><img src="assets/神明版/deity-神明.png" alt=""></div>
+    <div class="label deity-label" style="left:800px;top:190px;"><span class="name">toonflow-game-app · 至高神明</span><span class="tech">核心后端 v1.0.38 · :60002 · LLM 驱动多角色沉浸式 AI 故事引擎</span></div>
+
+    <!-- 左侧造物 -->
+    <div class="relic rl-electron"><img src="assets/神明版/creation-神匣.png" alt=""></div>
+    <div class="label lb-electron" style="left:290px;top:400px;"><span class="name">桌面安装端</span><span class="tech">Electron + NSIS · Win/Linux 封存之匣</span></div>
+
+    <div class="relic rl-web"><img src="assets/神明版/creation-传送门.png" alt=""></div>
+    <div class="label lb-web" style="left:300px;top:700px;"><span class="name">Web 前端</span><span class="tech">Vue 3 + Vite · 5173 · 觐见之门</span></div>
+
+    <div class="relic rl-fight"><img src="assets/神明版/creation-战灵拳甲.png" alt=""></div>
+    <div class="label lb-fight" style="left:300px;top:1010px;"><span class="name">格斗对局终端</span><span class="tech">Ikemen GO WASM · --story --conn · 神启战灵</span></div>
+
+    <!-- 右侧造物 -->
+    <div class="relic rl-apk"><img src="assets/神明版/creation-神塔.png" alt=""></div>
+    <div class="label lb-apk" style="left:1310px;top:400px;"><span class="name">Android APK</span><span class="tech">WebView + Gradle · 掌上圣像塔</span></div>
+
+    <div class="relic rl-h5"><img src="assets/神明版/creation-晶石.png" alt=""></div>
+    <div class="label lb-h5" style="left:1310px;top:700px;"><span class="name">移动 H5</span><span class="tech">Vue 3 H5 · 随身显圣晶石</span></div>
+
+    <div class="relic rl-plugin"><img src="assets/神明版/creation-符文拼图.png" alt=""></div>
+    <div class="label lb-plugin" style="left:1310px;top:1010px;"><span class="name">插件生态</span><span class="tech">Python CLI · zip→base64 · 神工符文</span></div>
+  </div>
+</body>
+</html>
