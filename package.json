@@ -49,6 +49,7 @@
     "node": ">=1.0.0"
   },
   "scripts": {
+    "postinstall": "npm rebuild sqlite3 --update-binary",
     "dev": "nodemon --inspect --exec tsx src/app.ts",
     "dev:gui": "electronmon -r tsx scripts/main.ts",
     "local:gui": "chcp 65001 > nul && cross-env NODE_ENV=local PREFER_PROCESS_ENV=1 electronmon -r tsx scripts/main.ts",
