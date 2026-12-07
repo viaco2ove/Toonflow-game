@@ -53,3 +53,21 @@ npmmirror 官方有 sqlite3 预编译镜像（`/mirrors/sqlite3/`），arm64 + v
 
 # **仓库声明式解决**
 加`.npmrc` + postinstall
+
+项目的 `.npmrc`（与 package.json 同级，无后缀）里加一行：
+
+```
+sqlite3_binary_site=https://npmmirror.com/mirrors/sqlite3/
+```
+
+这样任何机器（手机容器、新服务器）上 `npm install` / `npm rebuild` 时都会**自动**从 npmmirror 拉 arm64/v127 的二进制，不再碰 GitHub。这跟你们文档里已验证过的 electron/sass 镜像是同一套机制，只是补上了 sqlite3 这一项。
+
+再保险一层，package.json 加个 postinstall 脚本：
+
+```
+"scripts": {
+  "postinstall": "npm rebuild sqlite3 --update-binary"
+}
+```
+
+每次装依赖后自动重配绑定，与当前 Node ABI 始终匹配 —— 以后再 `n 22` 升级 Node，装包时自动重编译对应 ABI，不会再留雷。
