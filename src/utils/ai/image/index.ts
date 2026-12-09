@@ -120,9 +120,15 @@ export default async (input: ImageConfig, config: AIConfig) => {
     });
   }
 
-  // ★ AI_TEXT_DEBUG_HTTP_REQ=1：落盘本次生图的「统一请求体」（各厂商最终 HTTP body 都由此构造）。
-  //   imageBase64 含参考图原值；文件落在 AI_TEXT_DEBUG_HTTP_REQ_LOG_PATH。
-  //   语义级 dump 覆盖全部厂商；部分 axios 直连厂商（如 volcengine）另有更精确的线上 body dump。
+  // ★ AI_TEXT_DEBUG_HTTP_REQ=1：落盘本次生图的「**宿主内部语义快照**」。
+  //   ⚠ 重要（2026-12-12 用户踩坑澄清）：**这不是发给厂商的 HTTP body**！
+  //     它是宿主内部 ImageConfig 的展开（model/prompt/systemPrompt/size/aspectRatio/
+  //     resType/imageBase64），其中 imageBase64/aspectRatio/resType/systemPrompt 都是
+  //     **宿主内部字段**，厂商不认识（如 agnes 一律 400「X 不是文生图队列支持的字段」）。
+  //     拿这份文件当请求体重放必然失败 —— 真正的线上 body 由各 owned/*.ts 自己构造。
+  //   精确线上 body 请看各厂商的独立 dump：owned/volcengine → image_volcengine_*，
+  //     owned/agnes → image_agnes_*（2026-12-12 新增）。
+  //   语义级 dump 覆盖全部厂商（含未单独落盘精确 body 的），文件落在 AI_TEXT_DEBUG_HTTP_REQ_LOG_PATH。
   if (reqDumpEnabled()) {
     dumpAiHttpRequest(`u.ai.image_${String(manufacturer)}_${String(model)}`, {
       method: "PROVIDER",
@@ -137,7 +143,12 @@ export default async (input: ImageConfig, config: AIConfig) => {
         resType: input.resType,
         imageBase64: input.imageBase64 ?? null,
       },
-      extra: { via: "u.ai.image", manufacturer, model },
+      extra: {
+        via: "u.ai.image",
+        manufacturer,
+        model,
+        note: "★ 宿主内部语义快照，非厂商 HTTP body（imageBase64/aspectRatio/resType/systemPrompt 均为宿主内部字段）；真正的线上 body 见 image_<厂商>_* 落盘文件",
+      },
     });
   }
 

@@ -1,5 +1,6 @@
 import "../type";
 import axios from "axios";
+import { dumpAiHttpRequest, reqDumpEnabled } from "@/utils/ai/debugReqDump";
 
 /**
  * ★ agnes（api.agnes-ai.cn）专属图像厂商（2026-11-14）
@@ -48,6 +49,22 @@ export default async (input: ImageConfig, config: AIConfig): Promise<string> => 
     // ★ agnes 的图生图姿势：参考图放 extra_body.image（不是 /images/edits）
     body.extra_body = { image: input.imageBase64 };
     console.log(`[ai.image][agnes] t2i+refs via generations extra_body.image（${input.imageBase64.length} 张参考图）`);
+  }
+
+  // ★ 2026-12-09：落盘 agnes 生图的**精确线上请求体**。
+  //   image/index.ts 的 `u.ai.image_<厂商>_<模型>` dump 只是**宿主内部语义快照**
+  //   （model/prompt/systemPrompt/size/aspectRatio/resType/imageBase64），
+  //   **不是真正发给 agnes 的 body**——agnes 对多余顶层字段一律 400
+  //   （"imageBase64 不是文生图队列支持的字段" 等），拿那份文件当请求体重发必失败。
+  //   本文件才是真 body：model / prompt / size / response_format（+ extra_body.image）。
+  if (reqDumpEnabled()) {
+    dumpAiHttpRequest(`image_agnes_${String(config.model)}`, {
+      method: "POST",
+      url: endpoint,
+      headers: { Authorization: apiKey },
+      body,
+      extra: { via: "u.ai.image → owned/agnes", manufacturer: "agnes", model: config.model },
+    });
   }
 
   const resp = await axios.post(endpoint, body, {
