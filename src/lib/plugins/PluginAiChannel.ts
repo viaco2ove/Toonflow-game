@@ -53,6 +53,8 @@ export interface PluginAiInput {
   prompt?: string;
   /** 参考图：data:URL / http(s)，≤3 张；带图失败自动降级文生图并在 output.note 说明 */
   refImages?: string[];
+  /** ★ 2026-12-12：参考图的另一种字段名（宿主内部语义，与 u.ai.image 一致）——插件侧传这个 */
+  imageBase64?: string[];
   /** 画风提示（拼进 prompt，如 "2.5d-topdown-pixel"） */
   style?: string;
   /** 图片尺寸 1K / 2K / 4K（缺省 1K） */
@@ -166,9 +168,17 @@ export async function runPluginAiChannel(
       const style = String(input.style || "").trim();
       const sysClause = `（${sys.length > 600 ? sys.slice(0, 600) + "…" : sys}）`;
       const userText = `${prompt}，${style}${sysClause}`;
-      const refs = Array.isArray(input.refImages)
-        ? input.refImages.filter((x) => typeof x === "string" && x).slice(0, 3)
-        : [];
+      // ★ 2026-12-12 参考图来源兼容：插件侧（convoy-doomsday / field-survival 的
+      //   image agent）传的是 **imageBase64**（宿主内部语义，与 u.ai.image 一致），
+      //   旧实现只读 refImages → 参考图被静默丢弃（勾了参考图也等于没勾）。
+      //   两种字段名都收，imageBase64 优先。
+      const refCandidates = [
+        ...(Array.isArray(input.imageBase64) ? input.imageBase64 : []),
+        ...(Array.isArray(input.refImages) ? input.refImages : []),
+      ];
+      const refs = refCandidates
+        .filter((x) => typeof x === "string" && x)
+        .slice(0, 3);
       const pngRefs = await Promise.all(refs.map((r) => refImageToPng(r).catch(() => r)));
 
       const cfg = await u.getPromptAi("storyImageModel");
