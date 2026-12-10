@@ -65,14 +65,12 @@ RESTART_OR_START_APP_CMD = (
     f"  NODE_ENV=local tower-pm2 restart {shlex.quote(APP_NAME)} --update-env 2>&1; "
     "else "
     f"  NODE_ENV=local tower-pm2 start build/app.js --name {shlex.quote(APP_NAME)} --update-env 2>&1; "
-    "fi && "
-    "tower-pm2 save 2>&1"
+    "fi"
 )
 FASTET_RESTART_OR_START_APP_CMD = (
     "set -e; "
     f"cd {shlex.quote(APP_DIR)} && "
-    f"NODE_ENV=local tower-pm2 restart {shlex.quote(APP_NAME)} --update-env 2>&1; "
-    "tower-pm2 save 2>&1;"
+    f"NODE_ENV=local tower-pm2 restart {shlex.quote(APP_NAME)} --update-env 2>&1"
 )
 LAST_ACTION_LOG = "暂无操作记录"
 

@@ -113,6 +113,82 @@ export interface DumpEntry {
   extra?: Record<string, unknown>;
 }
 
+/** 内部语义快照的 label 前缀（u.ai.image / u.ai.text …）——这类文件记的是宿主内部字段 */
+const INTERNAL_SNAPSHOT_PREFIX = "u.ai.";
+
+/**
+ * 找到同一次请求对应的「内部语义快照」文件（u.ai.image_厂商_模型）。
+ * 配对依据：同厂商+模型、文件 mtime 在 15 秒内、取最新一个。
+ */
+function findInternalSnapshotFile(dir: string, vendorLabel: string): string | null {
+  // 厂商 label 形如 image_agnes_agnes-image-2.5-flash / openai_agnes-3.0-flash；
+  // 内部快照文件名形如 req_<ts>_u.ai.image_agnes_agnes-image-2.5-flash.json
+  // → 用「厂商+模型」两段做 key 匹配（厂商名/模型名可能含 '-'，不能简单拼前缀）
+  const parts = sanitizeLabel(vendorLabel).split("_").filter(Boolean);
+  const key = parts.length >= 2 ? parts.slice(-2).join("_") : sanitizeLabel(vendorLabel);
+  let best: { file: string; t: number } | null = null;
+  let files: string[] = [];
+  try {
+    files = fs.readdirSync(dir);
+  } catch {
+    return null;
+  }
+  for (const f of files) {
+    if (!f.startsWith("req_") || !f.endsWith(".json")) continue;
+    if (!f.includes(INTERNAL_SNAPSHOT_PREFIX)) continue;
+    if (!f.includes(key)) continue;
+    const full = path.join(dir, f);
+    let st: any = null;
+    try {
+      st = fs.statSync(full);
+    } catch {
+      continue;
+    }
+    const age = Date.now() - Number(st.mtimeMs || 0);
+    if (age > 15000) continue;
+    if (!best || Number(st.mtimeMs) > best.t) best = { file: full, t: Number(st.mtimeMs) };
+  }
+  return best ? best.file : null;
+}
+
+/**
+ * ★ 把**真正的厂商 HTTP body**回写到同一次请求的「内部语义快照」文件里。
+ * 背景（2026-12-12 用户诉求「我要它输出真正的 body 数据」）：
+ *   同一个生图请求会落两份文件——
+ *     req_<ts>_u.ai.image_<厂商>_<模型>.json  宿主内部语义（字段名厂商不认：imageBase64/aspectRatio/resType/systemPrompt）
+ *     req_<ts>_image_<厂商>_<模型>.json        真正的线上 body
+ *   两份分开看很容易只看到前者、误以为那就是线上 body。这里把真 body **并回**前者：
+ *     body = 真正的厂商请求体（可直接重放）；internalBody = 宿主内部语义。
+ */
+function attachVendorBodyToInternalSnapshot(vendorLabel: string, entry: DumpEntry, body: unknown): void {
+  const dir = String(process.env.AI_TEXT_DEBUG_HTTP_REQ_LOG_PATH || "").trim();
+  if (!dir) return;
+  const file = findInternalSnapshotFile(dir, vendorLabel);
+  if (!file) return;
+  try {
+    const j = JSON.parse(fs.readFileSync(file, "utf-8"));
+    if (j?.extra?.vendorBodyAttached) return;   // 已回写过，不重复
+    const internal = j.body;
+    j.internalBody = internal;
+    j.body = body;
+    if (entry.url) j.url = entry.url;
+    if (entry.headers) j.headers = sanitizeHeaders(entry.headers);
+    j._meta = {
+      ...(j._meta || {}),
+      kind: "internal-snapshot + vendor-body",
+      vendorLabel,
+      note:
+        "body = **真正的厂商 HTTP 请求体**（可直接重放）；internalBody = 宿主内部语义快照" +
+        "（imageBase64/aspectRatio/resType/systemPrompt 是宿主内部字段，厂商不认识）",
+    };
+    j.extra = { ...(j.extra || {}), vendorBodyAttached: true, vendorLabel };
+    fs.writeFileSync(file, JSON.stringify(j, null, 2), "utf-8");
+    console.info(`[ai:req_dump] 已把厂商真实 body 并入内部快照: ${path.basename(file)}`);
+  } catch (e: any) {
+    console.error("[ai:req_dump] attach vendor body failed:", e?.message || e);
+  }
+}
+
 /**
  * 落盘一条 HTTP 请求。AI_TEXT_DEBUG_HTTP_REQ=1 时有效，一个请求一个 JSON 文件：
  *   req_<timestamp>_<label>.json
@@ -123,6 +199,7 @@ export function dumpAiHttpRequest(label: string, entry: DumpEntry): void {
   const dir = String(process.env.AI_TEXT_DEBUG_HTTP_REQ_LOG_PATH || "").trim();
   if (!dir) return;
   const file = path.join(dir, `req_${Date.now()}_${sanitizeLabel(label)}.json`);
+  const body = normalizeDumpBody(entry.body);
   const dumpData = {
     _meta: {
       env: { AI_TEXT_DEBUG_HTTP_REQ: "1" },
@@ -130,9 +207,12 @@ export function dumpAiHttpRequest(label: string, entry: DumpEntry): void {
       method: entry.method || "POST",
       url: entry.url || "",
       dumpedAt: new Date().toISOString(),
+      ...(String(label).startsWith(INTERNAL_SNAPSHOT_PREFIX)
+        ? { kind: "internal-snapshot" }
+        : { kind: "vendor-http" }),
     },
     headers: sanitizeHeaders(entry.headers || {}),
-    body: normalizeDumpBody(entry.body),
+    body,
     ...(entry.extra ? { extra: entry.extra } : {}),
   };
   try {
@@ -140,6 +220,10 @@ export function dumpAiHttpRequest(label: string, entry: DumpEntry): void {
     fs.writeFileSync(file, JSON.stringify(dumpData, null, 2), "utf-8");
   } catch (e: any) {
     console.error("[ai:req_dump] error:", e?.message || e);
+  }
+  // ★ 厂商真 body（label 不带 u.ai. 前缀）落盘后 → 并回同一次请求的内部语义快照
+  if (!String(label).startsWith(INTERNAL_SNAPSHOT_PREFIX)) {
+    attachVendorBodyToInternalSnapshot(String(label), entry, body);
   }
 }
 

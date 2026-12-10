@@ -147,7 +147,8 @@ export default async (input: ImageConfig, config: AIConfig) => {
         via: "u.ai.image",
         manufacturer,
         model,
-        note: "★ 宿主内部语义快照，非厂商 HTTP body（imageBase64/aspectRatio/resType/systemPrompt 均为宿主内部字段）；真正的线上 body 见 image_<厂商>_* 落盘文件",
+        note: "★ 宿主内部语义快照，非厂商 HTTP body（imageBase64/aspectRatio/resType/systemPrompt 均为宿主内部字段）；" +
+          "厂商真 body 落盘后会自动并入本文件的 body 字段（internalBody 保留内部语义），两份文件也会各存一份",
       },
     });
   }

@@ -81,7 +81,6 @@ ls -lh /data/toonflow/logs/
 ```bash
 tower-pm2 restart toonflow-game
 tower-pm2 restart toonflow-game --update-env
-tower-pm2 save
 ```
 
 ## 停止后端
