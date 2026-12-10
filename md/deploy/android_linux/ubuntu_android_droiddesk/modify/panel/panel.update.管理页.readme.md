@@ -57,7 +57,7 @@ droiddesk-tower service logs Toonflow管理页 50
 | 组件 | 进程名 |
 |------|--------|
 | 后端服务 | `toonflow-game`（tower-pm2 托管） |
-| 管理面板 | `toonflow-panel`（supervisor 托管） |
+| 管理面板 | `toonflow-panel`（droiddesk-tower Service  托管） |
 
 ---
 
