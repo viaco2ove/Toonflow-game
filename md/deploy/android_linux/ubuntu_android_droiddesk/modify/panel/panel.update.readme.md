@@ -27,6 +27,31 @@ droiddesk-tower service add ToonflneowPanel /opt/toonflow/panel/start-panel.sh -
 #droiddesk-tower service config ToonflneowPanel
 ```
 
+## 更新 main.py 后的重启
+
+覆盖文件只是替换了磁盘上的代码，面板进程不会自动重新加载，必须重启 droiddesk-tower 里注册的服务：
+
+```bash
+# 1. 覆盖新文件
+cp ~/ubuntu/detail/main.py /opt/toonflow/panel/main.py
+
+# 2. 重启面板服务（名字与 service add 注册的一致）
+droiddesk-tower service restart ToonflneowPanel
+
+# 3. 确认状态
+droiddesk-tower service status ToonflneowPanel
+
+# 4. 看启动日志确认起得来
+droiddesk-tower service logs ToonflneowPanel 50
+```
+
+注意：
+- 服务名以实际注册为准，可先 `droiddesk-tower service list` 核对。
+- 不要拿重复执行 `service add` 当重启用，重启用 `service restart`。
+- keep_live 看门狗只负责"挂了拉起来"，不会感知 main.py 更新，改完代码必须手动 restart。
+
+---
+
 ## 二、进程名
 
 | 组件 | 进程名 |
