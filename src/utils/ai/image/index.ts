@@ -32,10 +32,22 @@ const normalizeImageErrorMessage = (message: string): string => {
 };
 
 const urlToBase64 = async (url: string): Promise<string> => {
-  const res = await axios.get(url, { responseType: "arraybuffer" });
-  const base64 = Buffer.from(res.data).toString("base64");
-  const mimeType = res.headers["content-type"] || "image/png";
-  return `data:${mimeType};base64,${base64}`;
+  // ★ 2026-12-12 韧性：厂商（agnes 等）response_format:url 时，这是生图成功后的必经下载环节。
+  //   此前无 timeout、无重试 —— COS 大图（1~2MB）网络瞬断/慢响应 = 整单生图判失败走兜底，
+  //   出现「厂商明明生成成功，游戏却显示兜底图」。加 30s 超时 + 2 次重试。
+  let lastErr: unknown = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await axios.get(url, { responseType: "arraybuffer", timeout: 30000 });
+      const base64 = Buffer.from(res.data).toString("base64");
+      const mimeType = res.headers["content-type"] || "image/png";
+      return `data:${mimeType};base64,${base64}`;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 3) await new Promise((r) => setTimeout(r, 1500 * attempt));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("生图结果下载失败");
 };
 
 const modelInstance = {
