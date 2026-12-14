@@ -20,12 +20,13 @@ import {
 } from "@/lib/gameEngine";
 
 /**
- * 事件在面板上的三态显示值。
+ * 事件在面板上的显示状态。
  * - "i"：进行中（idle / active / waiting_input）
  * - "s"：已完成（completed）
  * - "f"：已失败（章节失败或事件被判定为不可推进）
+ * - "u"：待发生（序号在当前事件之后，尚未开始）
  */
-export type EventDisplayStatus = "i" | "s" | "f";
+export type EventDisplayStatus = "i" | "s" | "f" | "u";
 
 /**
  * 面板上的单个事件条目。
@@ -39,7 +40,7 @@ export interface EventChainPanelItem {
   kind: string;
   /** 流程类型：introduction / chapter_content / chapter_ending_check / free_runtime */
   flowType: string;
-  /** 三态显示值：i 进行中 / s 已完成 / f 已失败 */
+  /** 显示状态：i 进行中 / s 已完成 / f 已失败 / u 待发生 */
   displayStatus: EventDisplayStatus;
   /** 事件事实（最多 3 条，供面板单行展示） */
   facts: string[];
@@ -124,6 +125,11 @@ function normalizePanelFacts(facts: unknown): string[] {
 /**
  * 把运行态 digest 转换为面板事件条目。
  *
+ * ★ 序号在当前事件之后的，判定为「待发生」：
+ *   章节大纲里已经排好、但还没轮到的事件，digest 的 eventStatus 是空的，
+ *   如果直接按"空值 → 进行中"处理，界面上会把还没发生的事件显示成 (i) 进行中，
+ *   与"倒数 4、5 是将要发生的事件"的语义冲突。
+ *
  * @param digest 运行态事件摘要
  * @param options 当前事件序号、章节失败标记
  */
@@ -132,15 +138,19 @@ function toEventChainPanelItem(
   options: { currentIndex: number; chapterFailed: boolean },
 ): EventChainPanelItem {
   const index = Number(digest?.eventIndex || 0);
+  // 序号大于当前事件 → 还没开始，属于「将要发生」
+  const isUpcoming = index > options.currentIndex;
   return {
     index,
     summary: String(digest?.eventSummary || "").trim(),
     kind: String(digest?.eventKind || "scene"),
     flowType: String(digest?.eventFlowType || "chapter_content"),
-    displayStatus: resolveEventDisplayStatus(String(digest?.eventStatus || ""), options.chapterFailed),
+    displayStatus: isUpcoming
+      ? "u"
+      : resolveEventDisplayStatus(String(digest?.eventStatus || ""), options.chapterFailed),
     facts: normalizePanelFacts(digest?.eventFacts),
     isCurrent: index === options.currentIndex,
-    isUpcoming: false,
+    isUpcoming,
   };
 }
 
@@ -180,7 +190,8 @@ export function buildUpcomingEventPreviews(
         summary,
         kind: String(stage?.kind || "scene"),
         flowType: "chapter_content",
-        displayStatus: "i",
+        // 预览事件尚未开始，状态是「待发生」而不是「进行中」
+        displayStatus: "u",
         facts: [],
         isCurrent: false,
         isUpcoming: true,
