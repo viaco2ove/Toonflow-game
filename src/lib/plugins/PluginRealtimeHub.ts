@@ -293,6 +293,11 @@ export async function performRealtimeAction(
     params,
   });
   updateSessionFromResult(session, r);
+  // ★ 2026-12-13（动作延迟阻塞·无阻塞方案）：受理型命令回执带 opId/accepted。
+  //   插件把慢命令（LLM/生图）改成「受理即回执 + 后台执行」后，ack 里的 response
+  //   只是一句「已受理：xxx」，真实结论走 state.pendingOps[opId]。
+  //   这里把插件返回的 op 信息透传给前端（前端也可自带 opId，不依赖本字段）。
+  const opInfo: any = (r.payload as any)?.data?.op || null;
   // ack（小消息，不丢）
   const ack = JSON.stringify({
     type: "ack",
@@ -302,6 +307,7 @@ export async function performRealtimeAction(
     httpStatus: r.status,
     response: r.response,
     code: r.code,
+    ...(opInfo ? { opId: opInfo.opId, accepted: !!opInfo.accepted, op: opInfo.op } : {}),
     serverTick: (r.state as any)?.tick ?? session.lastState?.tick ?? null,
     ts: Date.now(),
   });

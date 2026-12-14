@@ -31,6 +31,24 @@ import {
   // ★ BUG-2 修复（2026-11-12）：plugin_state 内存态（权威）——DB 退化为快照。
   getHotPluginState,
 } from "@/lib/plugins/PluginSessionDataService";
+import { getPluginActionProtocol } from "@/lib/pluginRegistry";
+
+/* ── ★ 2026-12-13 动作通道埋点（动作延迟阻塞·无阻塞方案）─────────────────────
+ *   目的：量化「玩家实际在等谁」——等锁多久、执行多久、走的是 fast 还是 slow 锁、
+ *   受理型命令的 opId。排查「动作延迟」「特效不回收」时先看这组数据。
+ *   暴露方式：globalThis.__pluginActionMetrics（devtools 直接取），环形缓冲 300 条。
+ *   ─────────────────────────────────────────────────────────────────────── */
+const pluginActionMetrics: Array<Record<string, any>> = [];
+const PLUGIN_ACTION_METRICS_MAX = 300;
+function recordPluginActionMetric(m: Record<string, any>): void {
+  try {
+    pluginActionMetrics.push({ ...m, at: Date.now() });
+    if (pluginActionMetrics.length > PLUGIN_ACTION_METRICS_MAX) pluginActionMetrics.shift();
+    (globalThis as any).__pluginActionMetrics = pluginActionMetrics;
+  } catch {
+    /* ignore */
+  }
+}
 
 /**
  * ★ 2026-11-21 故事行影子缓存 + 脏写门闸（修「一卡一卡」主矛盾，授权改造）。
@@ -114,13 +132,28 @@ export async function performPluginTickCore(opts: PluginTickCoreOptions): Promis
   }
 
   try {
-    // ★ O4：sys_* 慢命令（LLM 决策/对话/商城生成，1-5s）走独立慢锁——
-    //   不与 10Hz 帧 tick 抢锁（AI 决策期间游戏帧照常推进）。
-    const isSlowCmd = action.startsWith("sys_");
+    // ★ 通用能力（2026-12-13）：锁策略由**插件 manifest 声明**决定。
+    //   插件在 contributes.minigame.protocol.slowActions 里声明哪些动作是慢的（LLM/生图等）；
+    //   命中 → 走独立慢锁（不与 10Hz 帧 tick 抢锁，AI 决策期间游戏帧照常推进）。
+    //   宿主**不硬编码任何插件的业务 action 名**。
+    //   插件未声明时回退兼容规则（action 以 "sys_" 开头视为慢命令）→ 老插件行为不变。
+    const actionProtocol = await getPluginActionProtocol(userId, pluginId);
+    const slowActions = actionProtocol?.slowActions || [];
+    const isSlowCmd = slowActions.length ? slowActions.includes(action) : action.startsWith("sys_");
     const lockFn = isSlowCmd ? withSlowLock : withSessionLock;
+
+    // ★ 2026-12-13（动作延迟阻塞·无阻塞方案）：锁等待/执行耗时埋点。
+    //   用途：看清「玩家实际在等谁」——排队深度、锁等待、执行耗时、opId。
+    const _lockReqAt = Date.now();
+    const _opId = String((params as any)?.opId || "");
+    let _lockWaitMs = 0;
+    let _rev = 0;
+    let _conflict = false;
 
     // 串行化同一 session 的 tick 请求，防止并发读写 plugin_state 覆盖
     const outcome = await lockFn(sessionId, async (): Promise<{ status: number; body: any; stateUnchanged: boolean; state: Record<string, any> | null; response: string; code: number }> => {
+      _lockWaitMs = Date.now() - _lockReqAt;
+      const _execStart = Date.now();
       const db = getGameDb();
 
       // ── 会话加载 + 插件执行上下文（与 MCP 共用）──
@@ -249,7 +282,7 @@ export async function performPluginTickCore(opts: PluginTickCoreOptions): Promis
       const _seg1 = performance.now();
 
       // ── 执行 + 状态读写统一（M2）：本函数已持会话锁（须覆盖下方 stateJson 写回）→ lock:"none"
-      const { result, resultState, stateUnchanged, hostStateMutated } = await executePluginActionWithState({
+      const { result, resultState, stateUnchanged, hostStateMutated, rev, conflict } = await executePluginActionWithState({
         ctx: ctx as any,
         scope,
         action,
@@ -261,6 +294,9 @@ export async function performPluginTickCore(opts: PluginTickCoreOptions): Promis
         lock: "none",
       });
       const _seg2 = performance.now();
+      // ★ 2026-12-13（批次5）：状态修订号 / 并发写冲突（观测用）
+      if (rev != null) _rev = rev;
+      if (conflict) _conflict = true;
       // ★ writeback 补丁 / over 结算写回动了 state.player/npcs → 行必须落库
       if (hostStateMutated) rowDirty = true;
 
@@ -329,12 +365,28 @@ export async function performPluginTickCore(opts: PluginTickCoreOptions): Promis
           response: publicState.plugin_response || "",
           code: result?.code ?? 0,
           message: result?.message ?? "",
+          // ★ 2026-12-13（无阻塞方案 批次4.1）：受理型命令的 op 信息透传
+          //   （opId / accepted / op）。慢命令改成「受理即回执 + 后台执行」后，
+          //   response 只是「已受理：xxx」，真实结论走 state.pendingOps[opId]。
+          op: (result as any)?.data || undefined,
         }),
         stateUnchanged,
         state: stateUnchanged ? null : (resultState as Record<string, any>),
         response,
         code,
       };
+    });
+
+    // ★ 2026-12-13（批次4.5）：动作通道埋点（锁等待 / 总耗时 / 锁模式 / opId）
+    recordPluginActionMetric({
+      action,
+      lockMode: isSlowCmd ? "slow" : "fast",
+      lockWaitMs: _lockWaitMs,
+      totalMs: Date.now() - _lockReqAt,
+      opId: _opId || undefined,
+      rev: _rev || undefined,
+      conflict: _conflict || undefined,
+      status: outcome.status,
     });
 
     return {

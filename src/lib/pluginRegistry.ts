@@ -319,6 +319,9 @@ export async function installFromZipFile(
       });
     }
 
+    // ★ 通用能力（2026-12-13）：预热「动作协议声明」缓存（安装/升级后立即生效，运行期不必查库）
+    primeActionProtocolCache(userId, manifest.id, manifest);
+
     return { pluginId: manifest.id, version: String(manifest.version || "0.0.1"), dirName: manifest.id, upgraded: !!upgraded && !!upgradedFrom };
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
@@ -542,6 +545,66 @@ export async function loadPluginManifestFromFile(userId: number, pluginId: strin
   } catch {
     return null;
   }
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * ★ 通用能力（2026-12-13）：插件的**动作协议声明**。
+ *
+ *   插件在 manifest 里自己声明动作类别：
+ *     contributes.minigame.protocol.immediateActions —— 即时类（纯表现/输入，当帧响应）
+ *     contributes.minigame.protocol.slowActions      —— 慢动作（LLM / 生图等耗时命令）
+ *
+ *   宿主（后端锁策略、网页端排队策略）据此分流，
+ *   **不硬编码任何插件的业务 action 名** —— 那是通用能力，不是入侵。
+ *   插件未声明时，宿主走保守默认（全部保序 / 旧规则），行为不变。
+ *
+ *   读取带进程内缓存（TTL 60s）+ 安装时预热，避免每拍查库。
+ * ══════════════════════════════════════════════════════════════════════════ */
+export interface PluginActionProtocol {
+  /** 即时类动作：宿主直发不排队，后端走 fast 锁 */
+  immediateActions: string[];
+  /** 慢动作：宿主排队保序，后端走 slow 锁（不与帧 tick 抢锁） */
+  slowActions: string[];
+}
+
+const protocolCache = new Map<string, { protocol: PluginActionProtocol; at: number }>();
+const PROTOCOL_CACHE_TTL_MS = 60_000;
+
+/** 从 manifest 对象里抽取协议声明（安装时预热用） */
+export function extractActionProtocol(manifest: any): PluginActionProtocol {
+  const p = manifest?.contributes?.minigame?.protocol;
+  return {
+    immediateActions: Array.isArray(p?.immediateActions) ? p.immediateActions.map(String) : [],
+    slowActions: Array.isArray(p?.slowActions) ? p.slowActions.map(String) : [],
+  };
+}
+
+/** 安装/更新后预热协议缓存（避免运行期首次查库） */
+export function primeActionProtocolCache(userId: number, pluginId: string, manifest: any): void {
+  protocolCache.set(`${userId}:${pluginId}`, {
+    protocol: extractActionProtocol(manifest),
+    at: Date.now(),
+  });
+}
+
+/** 读取插件的动作协议声明（未声明时返回空声明，宿主按保守默认处理） */
+export async function getPluginActionProtocol(
+  userId: number,
+  pluginId: string,
+): Promise<PluginActionProtocol> {
+  const key = `${userId}:${pluginId}`;
+  const hit = protocolCache.get(key);
+  if (hit && Date.now() - hit.at < PROTOCOL_CACHE_TTL_MS) return hit.protocol;
+  let protocol: PluginActionProtocol = { immediateActions: [], slowActions: [] };
+  try {
+    const record = await u.db("t_plugin").where({ userId, pluginId }).first();
+    const raw = record?.manifestJson ? String(record.manifestJson) : "";
+    if (raw) protocol = extractActionProtocol(JSON.parse(raw));
+  } catch {
+    /* 读不到 → 保守默认 */
+  }
+  protocolCache.set(key, { protocol, at: Date.now() });
+  return protocol;
 }
 
 /* 消除未用变量告警 */

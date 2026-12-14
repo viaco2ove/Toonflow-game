@@ -51,6 +51,11 @@ export const PLUGIN_STATE_KEY = "plugin_state";
 const tickLocks = new Map<string, Promise<void>>();
 const slowLocks = new Map<string, Promise<void>>();
 
+/** ★ 2026-12-13（批次5）：状态修订号（scope → rev）。
+ *   旁路维护，**不进 plugin_state**（进 state 会破坏 O1 无变化判定 → 304 失效）。
+ *   用途：检测「基于陈旧基线的并发写」，为后续放开并发写提供依据。 */
+const stateRevs = new Map<string, number>();
+
 /** 帧锁：帧 tick / MCP tool 写操作 */
 export function withSessionLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
   const prev = tickLocks.get(sessionId) || Promise.resolve();
@@ -118,6 +123,10 @@ export interface ExecutePluginActionWithStateResult {
   /** ★ 2026-11-21 影子缓存配套：本拍消费动了宿主 stateJson（writeback 补丁 / over 结算
    *  写回）→ 调用方必须把故事行落库。普通 tick 此值为 false（行内容逐字节无变化）。 */
   hostStateMutated: boolean;
+  /** ★ 2026-12-13（批次5）：本次执行后的状态修订号（旁路，不进 state） */
+  rev?: number;
+  /** ★ 2026-12-13（批次5）：本次执行期间是否检测到并发写（基于陈旧基线） */
+  conflict?: boolean;
 }
 
 /**
@@ -153,8 +162,20 @@ export async function executePluginActionWithState(
     }
 
     // ── 执行（entry.handle_action：拿 prev 重建、推进一次、返回新 state）──
+    // ★ 2026-12-13（批次5）：**状态修订号 + 冲突检测**（乐观并发·观测版）。
+    //   rev 由后端在旁路 Map 里维护，**不进 state**（进 state 会破坏 O1「无变化跳过落盘 /
+    //   304 增量回传」判定 → 每拍全量回传，带宽与 DB 压力回退）。
+    //   检测：本次执行期间若旁路 rev 被别的请求推进过 → 说明本次是基于**陈旧基线**的写
+    //   （典型来源：慢命令跨 await 回写、两条并发写命令）→ 记 conflict 埋点。
+    //   当前策略：**只检测不自动重放**——L1 写命令有副作用（扣款/落库），重放会重复执行；
+    //   待这些命令引入幂等键后再放开自动重放。
+    const _scopeKey = pluginScopeKey(scope);
+    const revAtStart = stateRevs.get(_scopeKey) || 0;
     const result = await executePluginAction(ctx, action, params, prev as any);
     const resultState: any = result?.state ?? prev;
+    const conflict = (stateRevs.get(_scopeKey) || 0) !== revAtStart;
+    const rev = revAtStart + 1;
+    stateRevs.set(_scopeKey, rev);
 
     // ── 宿主消费（原 tick.ts 逐行等价）： ──
     // ① writeback 增量补丁：插件对用户动态参数卡（背包/技能/金钱）的改动写回 stateJson，
@@ -215,7 +236,7 @@ export async function executePluginActionWithState(
     //   sys_* 命令 / phase 变化 / forceSync 永远带全量（前端消费路径不受影响）。
     const stateUnchanged = !forceSync && pluginStateLastJson.get(scopeKey) === compareNow;
 
-    return { result, resultState, prev, forceSync, stateUnchanged, hostStateMutated };
+    return { result, resultState, prev, forceSync, stateUnchanged, hostStateMutated, rev, conflict };
   };
 
   if (lock === "none") return run();
