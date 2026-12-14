@@ -346,16 +346,17 @@ export function buildChapterJudgePanel(state: Record<string, any>, chapter?: any
   const view = (state as any)?.lastChapterJudgeView;
 
   // 自由模式：没有章节结束条件，不调用章节判定，也就谈不上预测。
-  // 这里明确返回"不适用"，让前端显示说明文案而不是一片空白。
+  // ★ 但"发生了什么事实"仍然要有：事实由编排 AI 每轮写入 dynamicEvents[].runtimeFacts，
+  //   与事件面板的自由模式事实共用同一份数据源，不能因为不做判定就留空。
   if (isFreeMode) {
     return {
       outcome: "free_mode",
       notApplicable: true,
-      notApplicableReason: "自由模式不进行章节判定，因此没有成功/失败/缓和预测",
+      notApplicableReason: "自由模式不进行章节判定，因此没有成功/失败/缓和预测；以下事实由编排结果累积产生",
       reason: "",
       matchedRule: "",
       nextChapterId: null,
-      facts: [],
+      facts: collectFreeModeFacts(state, 12),
       failurePrediction: "",
       successPrediction: "",
       neutralPrediction: "",
