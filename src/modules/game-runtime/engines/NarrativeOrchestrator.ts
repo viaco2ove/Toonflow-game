@@ -14,6 +14,7 @@ import {
   upsertRuntimeEventDigestState,
   normalizeRolePair,
   nowTs,
+  writeOrchestrationViewToState as writeOrchestrationViewToStateShared,
   parseJsonSafe,
   readChapterProgressState,
   readRuntimeCurrentEventState,
@@ -6187,8 +6188,50 @@ export function triggerStoryMemoryRefreshInBackground(input: {
   return Promise.resolve();
 }
 
+/**
+ * 把本轮编排结果写入 state.lastOrchestrationView。
+ *
+ * 实现复用 gameEngine 的 writeOrchestrationViewToState（工具层），
+ * 避免与 finalizeOrchestrationResult 的兜底写入两处实现漂移。
+ *
+ * ★ 事件链 v2：AI 编排师决定"把回合交还给用户"时，plan 里 role/motive 天然为空
+ *   （见 runNarrativePlan 的 canYieldDirectly 分支）。
+ *   但这仍然是**一次编排**——用户明确说过"编排角色说话里面包括了编排用户说话"。
+ *   所以这里补上"用户"这个发言人和对应的等待说明，保证「编排」tab 在用户回合也有内容。
+ *
+ * @param state 会话运行态
+ * @param result 本轮编排结果
+ */
+function writeOrchestrationViewToState(
+  state: JsonRecord,
+  result: NarrativePlanResult | OrchestratorResult,
+): void {
+  if (!state || typeof state !== "object") return;
+  const roleType = sanitizeRoleType(result.roleType);
+  const isPlayerTurn = roleType === "player";
+  const playerName = normalizeScalarText((state as any)?.player?.name) || "用户";
+  writeOrchestrationViewToStateShared(state, {
+    planSource: String((result as any)?.planSource || (result as any)?.source || ""),
+    // ★ 与 SessionService.buildWaitingForUserSessionPlan 口径一致：
+    //   用户回合 role 固定「用户」，玩家真名只出现在 motive 里。
+    role: normalizeScalarText(result.role) || (isPlayerTurn ? "用户" : ""),
+    roleType,
+    motive: normalizeScalarText(result.motive) || (isPlayerTurn ? `等待${playerName}输入下一步行动` : ""),
+  });
+}
+
 // 把编排结果里的状态增量应用到运行时 state。
 export function applyOrchestratorResultToState(state: JsonRecord, result: NarrativePlanResult | OrchestratorResult) {
+  // ★ 事件链 v2：把本轮编排结果落到 state.lastOrchestrationView。
+  //
+  // 为什么写在这里而不是 applySessionNarrativePlanToState：
+  // - applyOrchestratorResultToState 是**所有**编排落地路径的汇合点
+  //   （advanceNarrativeUntilPlayerTurn 循环、applySessionNarrativePlanToState、debugStep），
+  //   而 applySessionNarrativePlanToState 只覆盖「仲裁后提交 plan」这一条；
+  // - addMessage 的内联编排走 advanceNarrativeUntilPlayerTurn，之前写不进面板，导致
+  //   「编排」tab 在多数真实回合里都是空的；
+  // - 只写 state（JSON），不改表结构，老会话没有该字段时面板按空态展示。
+  writeOrchestrationViewToState(state, result);
   applyStateDelta(state, sanitizeNarrativeStateDelta(result.stateDelta || {}, {
     allowStateDelta: true,
   }));

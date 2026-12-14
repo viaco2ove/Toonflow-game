@@ -2447,6 +2447,70 @@ export function readChapterProgressState(state: unknown): ChapterProgressState {
   return normalizeChapterProgressState(state.chapterProgress);
 }
 
+/**
+ * 把本轮编排结果写入 state.lastOrchestrationView。
+ *
+ * 作用（事件链 v2）：
+ * - 让前端「编排」tab 能感知"这轮是谁说、动机是什么、走了哪条仲裁分支"；
+ * - 只写 state（JSON），不改数据库表结构，老会话没有该字段时面板按空态展示；
+ * - 每次覆盖上一轮，保证面板展示的永远是最新一轮。
+ *
+ * 为什么放在这里：
+ * - 编排落地有两条路径（applyOrchestratorResultToState 汇合点 + finalizeOrchestrationResult 兜底），
+ *   两边都要写同一份结构，放在工具层避免两处实现漂移；
+ * - arbitrationReason / outcome 由并发仲裁层先写，这里只补 role/roleType/motive/planSource，
+ *   不会把仲裁原因覆盖掉。
+ *
+ * ★ 事件链 v2 修复：写入必须是"非破坏性"的。
+ *   - 早返回路径（小游戏让位、切章等待）会带着**空 plan** 走到这里，
+ *     如果照单全收地把四个字段写成空串，就会把上一轮的真实编排清空，
+ *     面板于是显示"本轮未产生编排"——而上一轮明明有编排。
+ *     所以：整份视图都为空时直接不写，保留上一轮的真实编排。
+ *   - "编排用户说话"（AI 把回合交还给用户）天然没有 role/motive，
+ *     这里补上用户身份与等待说明，保证面板在用户回合也有内容可看。
+ *
+ * @param state 会话运行态
+ * @param view 本轮编排的关键字段
+ */
+export function writeOrchestrationViewToState(
+  state: JsonRecord,
+  view: { planSource?: string; role?: string; roleType?: string; motive?: string },
+): void {
+  if (!isRecord(state)) return;
+  const previous = isRecord(state.lastOrchestrationView) ? state.lastOrchestrationView : {};
+  const nextPlanSource = String(view?.planSource || "").trim();
+  const nextRole = String(view?.role || "").trim();
+  const nextRoleType = String(view?.roleType || "").trim().toLowerCase();
+  const nextMotive = String(view?.motive || "").trim();
+
+  // 整份视图都为空 → 本轮没有编排信息，直接放弃写入，保留上一轮的真实编排。
+  if (!nextPlanSource && !nextRole && !nextRoleType && !nextMotive) {
+    return;
+  }
+
+  // 编排用户说话：AI 编排师决定把回合交还给用户时 role/motive 天然为空。
+  // 这里补上用户身份与"等待输入"的说明，让「编排」tab 在用户回合也有内容。
+  //
+  // ★ 口径对齐：role 用字面量「用户」，motive 里才带玩家角色真名。
+  //   这与 SessionService.buildWaitingForUserSessionPlan（rule 路径）保持一致，
+  //   否则同一个会话里 AI 回合显示「陈野」、rule 回合显示「用户」，面板角色会来回跳。
+  const playerName = String((state.player as any)?.name || "用户").trim() || "用户";
+  const isPlayerTurn = nextRoleType === "player";
+  const resolvedRole = nextRole || (isPlayerTurn ? "用户" : "");
+  const resolvedMotive = nextMotive || (isPlayerTurn ? `等待${playerName}输入下一步行动` : "");
+
+  state.lastOrchestrationView = {
+    planSource: nextPlanSource || String(previous.planSource || ""),
+    role: resolvedRole,
+    roleType: nextRoleType || String(previous.roleType || ""),
+    motive: resolvedMotive,
+    // 仲裁原因与判章结论由并发仲裁层写入，这里只补展示字段，不覆盖。
+    arbitrationReason: String(previous.arbitrationReason || ""),
+    outcome: String(previous.outcome || ""),
+    updatedAt: Date.now(),
+  };
+}
+
 // 从 state 中读取当前事件，
 // 并优先用当前 eventIndex 命中的动态事件来补足 summary/facts/status。
 //

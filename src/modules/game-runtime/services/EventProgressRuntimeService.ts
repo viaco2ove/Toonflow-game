@@ -526,6 +526,34 @@ export async function evaluateEventProgressByAi(
 ): Promise<AiEventProgressResolution | null> {
   const totalStartedAt = Date.now();
   const start = Date.now();
+  // ★ 事件链 v2：自由模式门控 —— 自由模式不调用事件进度判定。
+  //
+  // 背景：
+  // - 自由模式（章节无完成条件 / 当前已进入 free_runtime 动态事件流）没有静态事件链，
+  //   事件进度判定要回答的「当前事件是否结束、下一步到哪」在这里没有意义；
+  // - 自由模式的事件推进完全由编排 AI 负责（编排结果里的 eventFacts 持续写入 digest），
+  //   如果这里再跑一次判定，AI#2 会对着动态事件瞎猜，容易把 phase 错切到不存在的下一事件；
+  // - 自由模式仍然需要事实记录，那部分由编排 AI + 记忆管理器负责，不依赖本判定。
+  //
+  // 判定维度：
+  // - 章节维度：isFreeChapterRuntimeMode(chapter) —— 章节本身没有结束条件与 endingRules；
+  // - 运行时维度：当前事件已经是 free_runtime —— 章节有条件但事件已耗尽进入自由剧情。
+  const isFreeRuntimeFlow = normalizeScalarText(
+    (input.state as any)?.currentEvent?.eventFlowType
+    || (input.state as any)?.currentEventDigest?.eventFlowType
+    || "",
+  ) === "free_runtime";
+  if (isFreeChapterRuntimeMode(input.chapter) || isFreeRuntimeFlow) {
+    // 这里用 console.log 而不是 DebugLogUtil.log：自由模式跳过判定直接影响 AI 调用量，
+    // 属于需要在生产日志里也能看到的关键行为，不应该只在 debug 开关打开时才可见。
+    console.log("[story:event_progress:runtime] 自由模式：跳过事件进度判定", JSON.stringify({
+      chapterId: Number(input.chapter?.id || 0),
+      chapterTitle: normalizeScalarText(input.chapter?.title),
+      freeChapter: isFreeChapterRuntimeMode(input.chapter),
+      freeRuntimeFlow: isFreeRuntimeFlow,
+    }));
+    return null;
+  }
   // story-event-progress
   const systemPrompt = await loadEventProgressPrompt();
   const inputSnapshot = buildEventProgressInputSnapshot(input);
