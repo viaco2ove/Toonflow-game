@@ -26,7 +26,7 @@
  *     此时传 none，本模块不再叠加加锁（同一把锁重入会死锁）。
  */
 import { executePluginAction, type PluginGameContext } from "@/lib/PluginExecutor";
-import { applyFieldSurvivalWriteback, applyPlayerCardPatch } from "@/lib/pluginWriteback";
+import { applyFieldSurvivalWriteback, applyNpcParameterPatches, applyPlayerCardPatch } from "@/lib/pluginWriteback";
 import {
   getPluginData,
   setPluginData,
@@ -183,7 +183,20 @@ export async function executePluginActionWithState(
     let hostStateMutated = false;
     const wbPatch = (result as any)?.state?.writeback;
     if (hostState && wbPatch && typeof wbPatch === "object" && Object.keys(wbPatch).length > 0) {
-      applyPlayerCardPatch(hostState, wbPatch);
+      // ★ M5（2026-12-14）：writeback 里的 `npcParameterPatches` 是 **NPC 角色卡补丁**
+      //   （[{roleId|roleName, patch:{...}}]，与旧小游戏形态同名字段同语义）→
+      //   先摘出来按 id/name 匹配 state.npcs 写 parameterCardJson，
+      //   **剩余键值**才作为玩家卡补丁（否则这个数组键会被当玩家卡字段写进去）。
+      const npcPatches = Array.isArray((wbPatch as any).npcParameterPatches)
+        ? (wbPatch as any).npcParameterPatches
+        : [];
+      if (npcPatches.length) delete (wbPatch as any).npcParameterPatches;
+      if (npcPatches.length) {
+        applyNpcParameterPatches(hostState, npcPatches);
+      }
+      if (Object.keys(wbPatch).length > 0) {
+        applyPlayerCardPatch(hostState, wbPatch);
+      }
       (result as any).state.writeback = null;
       hostStateMutated = true;
     }
