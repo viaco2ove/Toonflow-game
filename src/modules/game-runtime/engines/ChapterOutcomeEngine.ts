@@ -21,6 +21,21 @@ export interface ChapterOutcomeResult {
   reason?: string | null;
   guideSummary?: string | null;
   guideFacts?: string[] | null;
+  /**
+   * 失败预测：什么行为会导致章节失败。
+   * 事件链 v2 新增，供前端"章节判定"面板展示。
+   */
+  failurePrediction?: string | null;
+  /**
+   * 成功预测：什么行为会达成章节成功。
+   * 事件链 v2 新增，供前端"章节判定"面板展示。
+   */
+  successPrediction?: string | null;
+  /**
+   * 缓和预测：什么行为既不会失败也不会成功，但能继续推进剧情。
+   * 事件链 v2 新增，供前端"章节判定"面板展示。
+   */
+  neutralPrediction?: string | null;
 }
 
 export interface ChapterOutcomeInput {

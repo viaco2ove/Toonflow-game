@@ -53,7 +53,83 @@ const chapterJudgeOutputSchema = {
   next_chapter_id: z.union([z.number().int().positive(), z.null()]).optional(),
   guide_summary: z.string().nullable().optional(),
   guide_facts: z.array(z.string()).optional(),
+  // ★ 事件链 v2：三种预测，供前端"章节判定"面板展示。
+  //   均为可选，老模型返回不含这些字段时按空串处理，不影响判定结果。
+  failure_prediction: z.string().nullable().optional(),
+  success_prediction: z.string().nullable().optional(),
+  neutral_prediction: z.string().nullable().optional(),
 };
+
+/**
+ * 归一化章节判定的三种预测文本。
+ *
+ * 作用：
+ * - 事件链 v2 要求章节判定返回「失败预测 / 成功预测 / 缓和预测」；
+ * - AI 可能返回 null / "暂无" / 非字符串，需要统一收敛成可展示的短文本；
+ * - 统一在这里裁剪长度，保证前端面板不会因为模型超长输出被撑破布局。
+ */
+function normalizePredictionText(input: unknown): string {
+  const text = normalizeScalarText(input);
+  if (!text || text === "暂无" || text === "null" || text === "undefined") return "";
+  return text.length > 120 ? `${text.slice(0, 120)}…` : text;
+}
+
+/**
+ * 读取"已发生的事实"，用于章节判定的输入与面板展示。
+ *
+ * 作用：
+ * - 事件链 v2 要求判章基于"发生了哪些事实"给出三种预测；
+ * - 事实来源与 buildChapterJudgeInputSnapshot 保持一致（事件 digest 事实 → 记忆事实）；
+ * - 面板与判章看到的是同一份事实，避免前端展示与模型输入对不上。
+ */
+export function readOccurredFactsForChapterJudge(state: JsonRecord): string[] {
+  const digestFacts = Array.isArray((state as any)?.currentEvent?.facts)
+    ? (state as any).currentEvent.facts.map((item: unknown) => normalizeScalarText(item)).filter(Boolean)
+    : [];
+  const memoryFacts = Array.isArray((state as any)?.memoryFacts)
+    ? (state as any).memoryFacts.map((item: unknown) => normalizeScalarText(item)).filter(Boolean)
+    : [];
+  const merged = Array.from(new Set([...digestFacts, ...memoryFacts]));
+  return merged.slice(0, 3).map((item) => (item.length > 60 ? `${item.slice(0, 60)}…` : item));
+}
+
+/**
+ * 把本轮章节判定结论写入 state.lastChapterJudgeView。
+ *
+ * 作用：
+ * - 事件链 v2 要把"章节判定"从后台黑盒变成前端可感知，需要一个稳定的数据落点；
+ * - 只写 state（JSON），不改数据库表结构，老会话没有该字段时前端按空态展示；
+ * - 每次判定覆盖上一轮，保证面板展示的永远是最新结论。
+ */
+export function writeChapterJudgeViewToState(state: JsonRecord, view: {
+  outcome: string;
+  reason: string | null;
+  matchedRule: string | null;
+  nextChapterId: number | null;
+  facts: string[];
+  failurePrediction: string;
+  successPrediction: string;
+  neutralPrediction: string;
+  guideSummary: string;
+  guideFacts: string[];
+  traceId: string;
+}): void {
+  if (!state || typeof state !== "object") return;
+  (state as Record<string, any>).lastChapterJudgeView = {
+    outcome: normalizeScalarText(view.outcome) || "continue",
+    reason: normalizeScalarText(view.reason),
+    matchedRule: normalizeScalarText(view.matchedRule),
+    nextChapterId: Number(view.nextChapterId) > 0 ? Number(view.nextChapterId) : null,
+    facts: Array.isArray(view.facts) ? view.facts.map((item) => normalizeScalarText(item)).filter(Boolean).slice(0, 3) : [],
+    failurePrediction: normalizePredictionText(view.failurePrediction),
+    successPrediction: normalizePredictionText(view.successPrediction),
+    neutralPrediction: normalizePredictionText(view.neutralPrediction),
+    guideSummary: normalizeScalarText(view.guideSummary),
+    guideFacts: Array.isArray(view.guideFacts) ? view.guideFacts.map((item) => normalizeScalarText(item)).filter(Boolean).slice(0, 3) : [],
+    traceId: normalizeScalarText(view.traceId),
+    judgedAt: Date.now(),
+  };
+}
 
 function normalizeScalarText(input: unknown): string {
   const text = String(input ?? "").trim();
@@ -320,6 +396,21 @@ function buildChapterJudgeInputSnapshot({
       }
     : null;
 
+  // ★ 事件链 v2：收集"已发生的事实"，作为章节判定的新增输入。
+  //   事件链 v2 要求判章能基于"发生了哪些事实"给出失败/成功/缓和预测。
+  //   来源优先级：当前事件 digest 的 eventFacts（事件判定 AI#2 合并后的事实）→ 记忆事实。
+  const occurredFacts = (() => {
+    const digestFacts = Array.isArray(currentEvent.eventFacts)
+      ? currentEvent.eventFacts.map((item: unknown) => normalizeScalarText(item)).filter(Boolean)
+      : [];
+    const memoryFacts = Array.isArray((state as any)?.memoryFacts)
+      ? (state as any).memoryFacts.map((item: unknown) => normalizeScalarText(item)).filter(Boolean)
+      : [];
+    // 去重后最多取 3 条，每条最多 60 字，避免判章 prompt 无谓膨胀。
+    const merged = Array.from(new Set([...digestFacts, ...memoryFacts]));
+    return merged.slice(0, 3).map((item) => shortText(item, 60) || "");
+  })();
+
   DebugLogUtil.log("story:memory:runtime", `buildChapterJudgeInputSnapshot worldGlobalBackground=${worldGlobalBackground} nextEvent=${nextEventInfo ? JSON.stringify({ index: nextEventInfo.index, label: nextEventInfo.label }) : "null"}`);
   DebugLogUtil.log("story:chapter_ending_check:debug", `recentDialogue (${recentDialogue.length}条): ${JSON.stringify(recentDialogue)}`);
   return {
@@ -329,6 +420,8 @@ function buildChapterJudgeInputSnapshot({
       ending_rules: endingRules,
       content: chapterContent,
     },
+    // ★ 事件链 v2：已发生事实（最多 3 条）。
+    occurred_facts: occurredFacts,
     world_intro: w.intro,
     world_global_background: worldGlobalBackground,
     current_event: {
@@ -603,6 +696,23 @@ async function evaluateChapterOutcomeByAi(input: EvaluateRuntimeOutcomeInput): P
     const nextChapterId = Number.isFinite(Number(nextChapterIdText)) && Number(nextChapterIdText) > 0
       ? Number(nextChapterIdText)
       : fallback.nextChapterId;
+    // ★ 事件链 v2：解析三种预测（失败 / 成功 / 缓和）。
+    //   模型可能不返回这些字段（老 prompt 或老模型），此时统一归一化为空串。
+    const failurePrediction = normalizePredictionText(
+      responseObject?.failure_prediction
+      || responseObject?.failurePrediction
+      || getPlainField(fieldMap, "failure_prediction", "failureprediction"),
+    );
+    const successPrediction = normalizePredictionText(
+      responseObject?.success_prediction
+      || responseObject?.successPrediction
+      || getPlainField(fieldMap, "success_prediction", "successprediction"),
+    );
+    const neutralPrediction = normalizePredictionText(
+      responseObject?.neutral_prediction
+      || responseObject?.neutralPrediction
+      || getPlainField(fieldMap, "neutral_prediction", "neutralprediction"),
+    );
     buildChapterJudgeStats({
       systemPrompt: prompt,
       prompt: userPrompt,
@@ -627,6 +737,10 @@ async function evaluateChapterOutcomeByAi(input: EvaluateRuntimeOutcomeInput): P
       reason,
       guideSummary: resultValue === "continue" ? guideSummary : null,
       guideFacts: resultValue === "continue" ? guideFacts : [],
+      // ★ 事件链 v2：三种预测原样透传，供上层写入 state.lastChapterJudgeView。
+      failurePrediction,
+      successPrediction,
+      neutralPrediction,
     };
   } catch (err) {
     buildChapterJudgeStats({
@@ -823,6 +937,22 @@ export async function evaluateRuntimeOutcome(input: EvaluateRuntimeOutcomeInput)
       nextChapterId,
     });
   }
+
+  // ★ 事件链 v2：把本轮判章结论与三种预测落到 state，供前端"章节判定"面板读取。
+  //   只写 state 不改表结构，迁移成本为零；面板关闭时这段逻辑对主链无任何影响。
+  writeChapterJudgeViewToState(input.state, {
+    outcome,
+    reason: evaluation.reason || null,
+    matchedRule: evaluation.matchedRule || null,
+    nextChapterId,
+    facts: readOccurredFactsForChapterJudge(input.state),
+    failurePrediction: evaluation.failurePrediction || "",
+    successPrediction: evaluation.successPrediction || "",
+    neutralPrediction: evaluation.neutralPrediction || "",
+    guideSummary: evaluation.guideSummary || "",
+    guideFacts: Array.isArray(evaluation.guideFacts) ? evaluation.guideFacts : [],
+    traceId: normalizeTraceMeta(input.traceMeta).requestId || "",
+  });
 
   return {
     evaluation,

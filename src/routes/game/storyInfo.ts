@@ -21,6 +21,12 @@ import {
 } from "./debugRuntimeShared";
 import u from "@/utils";
 import {
+  buildChapterJudgePanel,
+  buildEventChainPanel,
+  buildMemoryPanel,
+  buildOrchestrationPanel,
+} from "@/modules/game-runtime/services/StoryPanelService";
+import {
   loadPublishedChapter,
   loadPublishedWorld,
 } from "@/modules/game-runtime/services/publishedRuntime";
@@ -46,6 +52,29 @@ function readActivatedWorldBookFromState(state: Record<string, any>): { title: s
     content: String(item?.content || "").trim(),
     sticky: typeof item?.sticky === "number" ? item.sticky : undefined,
   })).filter((item: { title: string; content: string }) => item.title || item.content);
+}
+
+/**
+ * 读取会话最新消息 id。
+ *
+ * 用途：
+ * - 事件链 v2 的记忆面板用它判断「记忆整理是否落后于最新对话」；
+ * - 记忆整理是后台异步的，cursor 的 lastMessageId 小于最新消息 id 时说明还有一轮没整理完。
+ *
+ * @param sessionId 会话 ID
+ * @returns 最新消息 id；无消息或读取失败时返回 0
+ */
+async function readLatestMessageId(sessionId: string): Promise<number> {
+  try {
+    const row = await u.db("t_gameMessage")
+      .where({ sessionId })
+      .orderBy("id", "desc")
+      .first("id");
+    return Number(row?.id || 0);
+  } catch {
+    // 读取失败不影响主流程，面板记忆 tab 退化为不显示 pending
+    return 0;
+  }
 }
 
 /**
@@ -149,8 +178,8 @@ export default router.post(
         });
         // ★ 如果有 pendingChapterId，应该用 pendingChapterId 而不是 sessionRow.chapterId
         const effectiveChapterId = activeState.pendingChapterId
-          ? Number(activeState.pendingChapterId)
-          : activeChapterId;
+          ? Number(activeState.pendingChapterId) || 0
+          : Number(activeChapterId || 0);
         DebugLogUtil.log("story:memory:storyInfo","effectiveChapterId计算", {
           sessionId,
           pendingChapterId: activeState.pendingChapterId,
@@ -202,6 +231,10 @@ export default router.post(
         // ★ 阶段2 debug:从 state.vars 读取本轮编排激活的世界书条目，供前端"激活的世界书"面板展示。
         //   编排时写入 state，storyInfo 读取返回，避免 /game/orchestration 响应夹带编排过程数据。
         const activatedWorldBook = readActivatedWorldBookFromState(activeState);
+        // ★ 事件链 v2：一次性返回四块面板数据（事件 / 章节 / 编排 / 记忆）。
+        //   这些数据全部来自 state 的只读推导，不触发 AI、不写 state，
+        //   前端可直接用现有 2s 检测器刷新，不需要新增请求。
+        const latestMessageId = await readLatestMessageId(sessionRow.sessionId);
         return res.status(200).send(success({
           worldId: Number(sessionRow.worldId || 0),
           status: sessionStatus,
@@ -224,6 +257,11 @@ export default router.post(
           endDialog: sessionEndDialog,
           endDialogDetail: endDialogDetail,
           activatedWorldBook,
+          // ★ 事件链 v2：面板数据（事件链 / 章节判定 / 角色编排 / 记忆）
+          eventChainPanel: buildEventChainPanel(activeState, chapter),
+          chapterJudgePanel: buildChapterJudgePanel(activeState, chapter),
+          orchestrationPanel: buildOrchestrationPanel(activeState),
+          memoryPanel: buildMemoryPanel(activeState, latestMessageId),
           // 小游戏配置：前端根据此配置决定语音等待时间
           // AUDIO_PROXY_MIN_SEC 默认3秒，可通过环境变量配置
           miniGameConfig: {
@@ -322,6 +360,11 @@ export default router.post(
         allEventStageProgress: stageProgressView.allEventStageProgress,
         // ★ 阶段2 debug:从 state.vars 读取本轮编排激活的世界书条目
         activatedWorldBook: readActivatedWorldBookFromState(activeState),
+        // ★ 事件链 v2：调试分支同样返回四块面板数据，与正式分支保持一致
+        eventChainPanel: buildEventChainPanel(activeState, effectiveChapter),
+        chapterJudgePanel: buildChapterJudgePanel(activeState, effectiveChapter),
+        orchestrationPanel: buildOrchestrationPanel(activeState),
+        memoryPanel: buildMemoryPanel(activeState),
       }));
     } catch (err) {
       return res.status(500).send(error(u.error(err).message));

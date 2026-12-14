@@ -25,6 +25,7 @@ import {
   normalizeWorldBookOutput,
   buildWorldKnowledgeText,
   setChapterProgressState,
+  writeOrchestrationViewToState,
 } from "@/lib/gameEngine";
 import { ensureWorldRolesWithAiParameterCards } from "@/lib/roleParameterCard";
 import { applyExplicitMemoryDirectiveToPlayerCard } from "@/modules/game-runtime/services/PlayerMemoryDirectiveService";
@@ -1399,6 +1400,8 @@ function applyPlanTurnStateToSessionState(
 }
 
 // 正式会话只在裁决完成后提交一次 plan，避免 candidatePlan 提前污染 session state。
+// ★ 事件链 v2 的编排视图（state.lastOrchestrationView）统一由
+//   NarrativeOrchestrator.applyOrchestratorResultToState 写入，那是所有编排落地路径的汇合点。
 function applySessionNarrativePlanToState(params: {
   userId: number;
   world: any;
@@ -1406,8 +1409,7 @@ function applySessionNarrativePlanToState(params: {
   state: Record<string, any>;
   recentMessages: RuntimeMessageInput[];
   plan: Awaited<ReturnType<typeof runNarrativePlan>>;
-}) {
-  applyOrchestratorResultToState(params.state, params.plan);
+}) {  applyOrchestratorResultToState(params.state, params.plan);
   applyNarrativeMemoryHintsToState(params.state, params.plan.memoryHints);
   // ★ 阶段2 debug:把本轮激活的世界书条目写到 state.vars，供 /game/storyInfo 读取返回前端面板。
   //   不走 /game/orchestration 响应（保持最小 role/roleType/motive 响应）。
@@ -1427,6 +1429,9 @@ function applySessionNarrativePlanToState(params: {
     });
   }
   applyPlanTurnStateToSessionState(params.state, params.world, params.plan);
+  // ★ 事件链 v2：编排视图（state.lastOrchestrationView）统一在
+  //   applyOrchestratorResultToState 内部写入（那里是所有编排落地路径的汇合点）。
+  //   这里不再重复写，避免把并发仲裁层补写的 arbitrationReason 覆盖掉。
   return buildSessionPlanResult({
     ...params.plan,
     eventType: "on_orchestrated_reply",
@@ -2058,12 +2063,26 @@ async function runConcurrentSessionJudgeAndNarrative(params: {
   const discardCandidatePlan = () => {
     void candidatePlanPromise.catch(() => null);
   };
+  // ★ 事件链 v2：记录本轮仲裁结果，供前端「编排」tab 展示"为什么丢弃/复用了候选编排"。
+  //   只写 state，不影响仲裁逻辑本身。
+  const recordArbitration = (reason: string, planSource: string) => {
+    if (!params.state || typeof params.state !== "object") return;
+    const existing = (params.state.lastOrchestrationView as any) || {};
+    params.state.lastOrchestrationView = {
+      ...existing,
+      arbitrationReason: String(reason || ""),
+      outcome: String(mergedOutcome.outcome || ""),
+      planSource: String(planSource || existing.planSource || ""),
+      updatedAt: nowTs(),
+    };
+  };
   // guide 结局（需要引导用户完成章节条件）：丢弃当前编排结果，用章节判定的 guide 提示重新跑编排
   if (mergedOutcome.outcome === "guide") {
     logSessionOrchestrationKeyNode("session_concurrent_arbiter:discard_candidate", params.traceMeta, {
       reason: "judge_guide",
     });
     discardCandidatePlan();
+    recordArbitration("judge_guide", "guide_replan");
     const guideReason = String(mergedOutcome.evaluation?.reason || "章节需要引导用户推进剧情").trim();
     const guideHint = guideReason ? `[引导提示] ${guideReason}` : "";
     const finalPlan = await runNarrativePlan({
@@ -2098,6 +2117,7 @@ async function runConcurrentSessionJudgeAndNarrative(params: {
       reason: `judge_${mergedOutcome.outcome}`,
     });
     discardCandidatePlan();
+    recordArbitration(`judge_${mergedOutcome.outcome}`, "none");
     return {
       mergedOutcome,
       plan: null as SessionNarrativePlanResult | null,
@@ -2108,6 +2128,7 @@ async function runConcurrentSessionJudgeAndNarrative(params: {
       reason: "judge_continue_requires_guide",
     });
     discardCandidatePlan();
+    recordArbitration("judge_continue_requires_guide", "final");
     const finalPlan = await runNarrativePlan({
       userId: params.userId,
       world: params.world,
@@ -2150,6 +2171,7 @@ async function runConcurrentSessionJudgeAndNarrative(params: {
         currentEventIndex: currentProgress.eventIndex,
         reason: "candidate_event_index_behind_state",
       });
+      recordArbitration("candidate_event_index_behind_state", "rerun_after_stale_candidate");
       const finalPlan = await runNarrativePlan({
         userId: params.userId,
         world: params.world,
@@ -2182,6 +2204,7 @@ async function runConcurrentSessionJudgeAndNarrative(params: {
       role: String(candidatePlan.role || ""),
       awaitUser: Boolean(candidatePlan.awaitUser),
     });
+    recordArbitration("reuse_candidate", "candidate");
     return {
       mergedOutcome,
       plan: applySessionNarrativePlanToState({
@@ -2197,6 +2220,7 @@ async function runConcurrentSessionJudgeAndNarrative(params: {
     logSessionOrchestrationKeyNode("session_concurrent_arbiter:candidate_failed", params.traceMeta, {
       reason: String((err as any)?.message || "candidate_failed"),
     });
+    recordArbitration("candidate_failed", "fallback_final");
     const finalPlan = await runNarrativePlan({
       userId: params.userId,
       world: params.world,
@@ -2676,6 +2700,15 @@ async function addSessionMessageInner(input: AddSessionMessageInput, sessionId: 
         // 这里不能提前把输入权交还用户，否则前端会误以为小游戏回合已经结束。
         setPendingSessionNarrativePlan(state, pendingPlan as any);
         applyPlanTurnStateToSessionState(state, world, pendingPlan as any);
+        // ★ 事件链 v2：小游戏旁白播报也是一种「角色说话」，必须记进编排视图。
+        //   小游戏分支不经过 applyOrchestratorResultToState，如果这里不写，
+        //   面板的「编排」tab 在小游戏回合就会显示"本轮未产生编排"。
+        writeOrchestrationViewToState(state, {
+          planSource: "mini_game",
+          role: String(pendingPlan.role || state.narrator?.name || "旁白"),
+          roleType: String(pendingPlan.roleType || "narrator"),
+          motive: String(pendingPlan.motive || pendingPlan.presetContent || ""),
+        });
         // 记录小游戏回合日志
         const orchestration: MiniGameOrchestrationResult = {
           intercepted: true,
@@ -4220,6 +4253,24 @@ async function orchestrateSessionTurnInner(
             plan:result.plan
     }));
     applyWorldClockForTurn(narrativeProducedThisTurn, result.plan, activeChapter);
+    // ★ 事件链 v2：编排视图兜底写入。
+    //   正常编排落地时由 applyOrchestratorResultToState 写入；
+    //   但「等待用户输入」「切章等待」「pendingNarrativePlan 直返」这些早返回路径
+    //   不会经过那里，面板就会显示空编排。
+    //   finalizeOrchestrationResult 是本轮所有返回路径的汇合点，这里按最终 plan 补齐，
+    //   但保留并发仲裁层已经写好的 arbitrationReason / outcome。
+    //
+    // ★ 修复：plan 为 null 时不能把上一轮真实编排覆盖成空。
+    //   小游戏让位分支（pendingPlan 缺失）会走到这里，plan=null，
+    //   原实现会写入 {planSource:"",role:"",roleType:"",motive:""}，
+    //   把上一轮已经写好的编排内容整个清空，面板于是显示"本轮未产生编排"。
+    //   writeOrchestrationViewToState 现在对"整份为空"的写入直接放弃（保留上一轮）。
+    writeOrchestrationViewToState(state, {
+      planSource: String((result.plan as any)?.planSource || (result.plan as any)?.source || ""),
+      role: String((result.plan as any)?.role || ""),
+      roleType: String((result.plan as any)?.roleType || ""),
+      motive: String((result.plan as any)?.motive || ""),
+    });
     await db("t_gameSession").where({ sessionId }).update({
       stateJson: toJsonText(state, {}),
       chapterId: result.chapterId,
@@ -4731,6 +4782,22 @@ async function orchestrateSessionTurnInner(
       miniGameType,
       hasPendingPlan: !!pendingPlan,
     }));
+    // ★ 事件链 v2：小游戏让位时若没有 pendingPlan，plan 会是 null。
+    //   finalizeOrchestrationResult 的兜底写入会因此拿到空 plan，
+    //   这里先显式把小游戏这一轮的编排写进视图，避免面板被空值覆盖。
+    if (!pendingPlan) {
+      const miniGameNarration = String(
+        ((state.miniGame as any)?.ui?.narration)
+        || ((state.miniGame as any)?.session?.public_state?.plugin_response)
+        || "",
+      ).trim();
+      writeOrchestrationViewToState(state, {
+        planSource: "mini_game",
+        role: String(state.narrator?.name || "旁白"),
+        roleType: "narrator",
+        motive: miniGameNarration || "小游戏进行中，由旁白播报当前局面。",
+      });
+    }
     return finalizeOrchestrationResult({
       sessionId,
       status: sessionStatus,

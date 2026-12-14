@@ -5233,6 +5233,7 @@ const _PROMPT_STORY_CHAPTER = `你是章节判定器。你只判断当前章节�
 ## 入参说明
 current_event：当前事件
 next_event：该章节的下一事件，用于判断是否需要引导。一般来说没有下一事件，才需要result="guide"
+occurred_facts：已经发生的事实（最多3条）。三种预测必须基于这些事实 + ending_rules 具体化，禁止写空泛的"做正确的事"。
 ## 输出格式
 必须只输出一个 JSON 对象，不要解释，不要代码块，不要 markdown 格式。
 
@@ -5243,16 +5244,22 @@ next_event：该章节的下一事件，用于判断是否需要引导。一般�
 - next_chapter_id: number | null - 下一章 ID，无则为 null
 - guide_summary: string - 当 result="guide" 时的引导摘要，说明如何满足结束条件
 - guide_facts: string[] - 当 result="guide" 时的引导事实列表（1-3条）
+- failure_prediction: string - 失败预测：什么行为会导致章节失败
+- success_prediction: string - 成功预测：什么行为会达成章节成功
+- neutral_prediction: string - 缓和预测：什么行为既不会失败也不会成功，但能继续推进剧情
 
 ## 输出规则
 - 当 result="continue" 时，无须给出 guide_summary和 guide_facts.代表的是继续该章节的事件推进
 - 当 result="guide" 时，必须给出 guide_summary 和 1~3 条 guide_facts，说明下一步如何满足结束条件
 - 当 result="success" 或 "failed" 时，guide_summary 置空串，guide_facts 置空数组
+- failure_prediction / success_prediction / neutral_prediction 必须始终给出（result 为任意值都要给），用于向前端展示"接下来怎么走"
+- 三个预测必须基于 occurred_facts 与 ending_rules 具体化，每条不超过 80 字，禁止写"做正确的事""配合剧情"这类空话
+- failure_prediction 描述"玩家若这样做就会失败"，success_prediction 描述"玩家这样做就会达成成功条件"，neutral_prediction 描述"这样既不失败也不成功、但事件继续推进"
 
 ## 输出示例
 
 result=guide:
-{"result":"guide","matched_rule":null,"reason":"用户尚未输入名称、性别、年龄，未满足结束条件","next_chapter_id":null,"guide_summary":"需要引导用户输入角色名称、性别和年龄","guide_facts":["用户尚未提供角色基本信息","需要询问用户角色名称","需要询问用户角色性别和年龄"]}
+{"result":"guide","matched_rule":null,"reason":"用户尚未输入名称、性别、年龄，未满足结束条件","next_chapter_id":null,"guide_summary":"需要引导用户输入角色名称、性别和年龄","guide_facts":["用户尚未提供角色基本信息","需要询问用户角色名称","需要询问用户角色性别和年龄"],"failure_prediction":"若用户持续不提供基本信息，角色无法建立，章节将失败","success_prediction":"输入角色名称、性别和年龄，即可完成角色建立","neutral_prediction":"若用户只描述外观，角色建立仍未完成，但剧情可继续推进"}
 result=continue:
 {
   "result": "continue",
@@ -5262,7 +5269,10 @@ result=continue:
   "guide_summary": "暂无",
   "guide_facts": [
     "暂无"
-  ]
+  ],
+  "failure_prediction": "若用户继续沉默，孙悟空将判定用户为外人，章节失败",
+  "success_prediction": "明确站队并说明依据，可推进至下一章",
+  "neutral_prediction": "回避站队但提供有用信息，事件继续推进，不结束章节"
 }
 `;
 

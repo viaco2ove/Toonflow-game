@@ -475,6 +475,12 @@ export async function enforceResourceIsolation(req: Request, res: Response, next
       //   语义完全跑偏（2026-11-22 用户实测）。进白名单后走会话三态校验：
       //   不存在 → 404「会话不存在」；存在非本人 → 403「无权访问该会话」；本人 → 放行。
       "/game/storyInfo",
+      // ★ 事件链 v2：面板只读接口（事件 / 章节 / 记忆）。
+      //   这三个接口同样围绕正式会话读取 state，必须走会话三态校验，
+      //   否则会话 id 不存在时会落到项目归属兜底，报 403「无法确认资源归属项目」，语义跑偏。
+      "/game/storyEventProgress",
+      "/game/storyChapter",
+      "/game/storyMemory",
     ]);
     const sessionId = String((req.body || {}).sessionId ?? (req.query || {}).sessionId ?? "").trim();
     if (sessionId && sessionScopedGamePaths.has(path)) {
