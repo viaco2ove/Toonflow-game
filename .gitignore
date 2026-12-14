@@ -97,3 +97,4 @@ run.local.ps1
 /.workbuddy-ai/
 /src/lib/Toonflow-game/
 /src/modules/game-runtime/services/Toonflow-game/
+/src/routes/game/Toonflow-game/
