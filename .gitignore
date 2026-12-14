@@ -93,3 +93,5 @@ run.local.ps1
 /.workbuddy-ai/
 /.zcode/
 /scripts/web/
+/.workbuddy/
+/.workbuddy-ai/
