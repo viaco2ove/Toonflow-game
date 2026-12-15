@@ -64,7 +64,7 @@ RESTART_OR_START_APP_CMD = (
     f"if tower-pm2 describe {shlex.quote(APP_NAME)} >/dev/null 2>&1; then "
     f"  NODE_ENV=local tower-pm2 restart {shlex.quote(APP_NAME)} --update-env 2>&1; "
     "else "
-    f"  NODE_ENV=local tower-pm2 start build/app.js --name {shlex.quote(APP_NAME)} --update-env 2>&1; "
+    f"  NODE_ENV=local tower-pm2 start {shlex.quote(APP_NAME)} --update-env 2>&1; "
     "fi"
 )
 FASTET_RESTART_OR_START_APP_CMD = (
