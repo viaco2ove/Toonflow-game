@@ -140,6 +140,32 @@ async function refImageToPng(ref: string): Promise<string> {
    主入口：按契约路由，业务无关
    ============================================================ */
 
+/**
+ * ★ 生图结果压缩（通用能力，2026-12-17）：1K PNG base64 常有 1~3MB，
+ *   插件把它经 pluginData 通道带回前端时会超时（dev-host 桩 localStorage 配额 +
+ *   后端往返）→ 插件生成链卡死。压成 JPEG（质量 0.9、最长边 1600）体积通常降到 1/10。
+ *   压不动就原样返回，不阻断任何流程。
+ */
+async function compressGeneratedImage(dataUrl: string): Promise<string> {
+  try {
+    if (!/^data:image\//i.test(dataUrl)) return dataUrl;
+    const m = /^data:image\/[a-zA-Z+.-]+;base64,(.*)$/s.exec(dataUrl);
+    if (!m) return dataUrl;
+    const buf = Buffer.from(m[1], "base64");
+    // 已经是小图就不折腾
+    if (buf.length <= 300 * 1024) return dataUrl;
+    const out = await sharp(buf)
+      .rotate()
+      .resize({ width: 1600, height: 1600, fit: "inside", withoutEnlargement: true })
+      .jpeg({ quality: 90 })
+      .toBuffer();
+    if (out.length >= buf.length) return dataUrl;
+    return `data:image/jpeg;base64,${out.toString("base64")}`;
+  } catch {
+    return dataUrl;
+  }
+}
+
 export async function runPluginAiChannel(
   input: PluginAiInput,
   aiConfigKey = "storyMiniGameModel",
@@ -217,7 +243,14 @@ export async function runPluginAiChannel(
       }
       const dataUrl = String(content || "").trim();
       if (!dataUrl) return { ok: false, error: "生图返回空内容" };
-      const image = /^data:/i.test(dataUrl) ? dataUrl : `data:image/png;base64,${dataUrl}`;
+      let image = /^data:/i.test(dataUrl) ? dataUrl : `data:image/png;base64,${dataUrl}`;
+      // ★ 2026-12-17：大图压缩（通用能力，与插件业务无关）。
+      //   1K PNG base64 常有 1~3MB —— 插件要把图经 pluginData 通道带回前端时，
+      //   dev-host 桩（localStorage 5MB 配额）与后端往返都会超时（实测读回 10s
+      //   「宿主未响应」）→ 插件侧的生成链直接卡死。这里统一压成 JPEG（质量 0.9、
+      //   最长边 1600），体积通常降到 1/10，通道与落库都轻。
+      //   压不动（无 sharp/异常）就原样返回，不阻断。
+      image = await compressGeneratedImage(image);
       // 背景分离（宿主通用抠图能力，与业务无关）：成功换透明前景，失败保留原图不阻断
       let matting = "skipped";
       let finalImage = image;
