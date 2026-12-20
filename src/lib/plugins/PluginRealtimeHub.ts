@@ -17,7 +17,10 @@
 import { WebSocket } from "ws";
 import { runWithRequestContext } from "@/lib/requestContext";
 import { performPluginTickCore } from "@/lib/plugins/PluginTickCore";
-import { readPluginStateSnapshot } from "@/lib/plugins/PluginStateExecutor";
+import {
+  readPluginStateSnapshot,
+  getQueueMetrics,
+} from "@/lib/plugins/PluginStateExecutor";
 
 /** 单个会话的实时通道聚合态 */
 interface HubSession {
@@ -89,13 +92,19 @@ function wsSend(ws: WebSocket, data: string): boolean {
 }
 
 /** 推送一帧（state + actions + response）到会话的全部连接；慢消费者丢帧 */
-function pushToSession(session: HubSession, state: Record<string, any> | null): void {
+function pushToSession(
+  session: HubSession,
+  state: Record<string, any> | null,
+  scope?: { userId: number; sessionId: string; pluginId: string },
+): void {
   if (!state) return;
   const msg = JSON.stringify({
     type: "push",
     state,
     actions: session.lastActions,
     response: session.lastResponse,
+    // ★ 2026-12-20：动作队列积压指标（前端 HUD 在网络延迟旁显示「积压」）
+    __rt: getQueueMetrics(scope?.sessionId || "") || undefined,
     ts: Date.now(),
   });
   for (const ws of session.conns) {
@@ -112,13 +121,13 @@ function schedulePush(scope: { userId: number; sessionId: string; pluginId: stri
   session.lastState = state;
   const since = Date.now() - session.lastPushAt;
   if (since >= PUSH_MIN_INTERVAL_MS) {
-    pushToSession(session, state);
+    pushToSession(session, state, scope);
     return;
   }
   if (session.trailingTimer) return; // 已有待推尾帧（最新值已被 lastState 覆盖）
   session.trailingTimer = setTimeout(() => {
     session.trailingTimer = null;
-    pushToSession(session, session.lastState);
+    pushToSession(session, session.lastState, scope);
   }, PUSH_MIN_INTERVAL_MS - since);
 }
 
@@ -228,6 +237,8 @@ export function addRealtimeConnection(scope: RealtimeScope, ws: WebSocket): void
     state: syncState,
     actions: session.lastActions,
     response: session.lastResponse,
+    // ★ 2026-12-20：动作队列积压指标
+    __rt: getQueueMetrics(scope.sessionId) || undefined,
     serverTick: (syncState as any)?.tick ?? null,
     ts: Date.now(),
   });
@@ -318,7 +329,7 @@ export async function performRealtimeAction(
   //   常规推送仍走 schedulePush 节流不变。直接推后清掉待发尾帧（同 lastState 幂等，防双帧）。
   if (r.state) {
     if (session.trailingTimer) { clearTimeout(session.trailingTimer); session.trailingTimer = null; }
-    pushToSession(session, r.state);
+    pushToSession(session, r.state, scope);
   }
   // phase 变化（如 start→playing）确保 driver 状态正确；over/select 停自推进
   if (session.lastPhase === "playing") ensureDriver(scope, session);

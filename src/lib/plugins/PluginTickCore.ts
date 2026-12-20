@@ -20,6 +20,7 @@ import {
   withSessionLock,
   withSlowLock,
   PLUGIN_STATE_KEY,
+  getQueueMetrics,
 } from "@/lib/plugins/PluginStateExecutor";
 import {
   preparePluginExecutionContext,
@@ -369,6 +370,10 @@ export async function performPluginTickCore(opts: PluginTickCoreOptions): Promis
           //   （opId / accepted / op）。慢命令改成「受理即回执 + 后台执行」后，
           //   response 只是「已受理：xxx」，真实结论走 state.pendingOps[opId]。
           op: (result as any)?.data || undefined,
+          // ★ 2026-12-20：**动作队列积压指标**（通用运行时能力）——
+          //   waitMs 排队等待 / execMs 执行 / depth 队列深度。
+          //   前端 HUD 在网络延迟旁显示「积压」（用户 2026-12-20 要求）。
+          __rt: getQueueMetrics(sessionId) || undefined,
         }),
         stateUnchanged,
         state: stateUnchanged ? null : (resultState as Record<string, any>),

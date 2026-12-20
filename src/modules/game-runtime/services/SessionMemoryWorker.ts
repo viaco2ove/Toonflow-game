@@ -59,6 +59,40 @@ async function loadWorldForSession(db: any, worldId: number, userId: number, wor
   };
 }
 
+/**
+ * ★ 只回写 memoryWorker 字段（2026-12-20 修「小游戏插件态被整行回滚」竞态）：
+ *
+ * processSessionMemory 在 LLM 调用（秒级~分钟级）**之前**读的 row 是旧快照；
+ * 窗口期内 PluginTickCore（tick / sys_* 动作）可能已把更新的 stateJson 落行。
+ * 旧实现把旧 state 整行写回并 bump updateTime → 两层破坏：
+ *   ① 小游戏插件态（miniGame.session 下 entry.js 的内存权威字段，如实体图库
+ *      spriteGallery、副本进度）被整体回滚；
+ *   ② updateTime 变更让 tick 影子缓存判定「外部写入」→ 从这份过期行重建影子，
+ *      内存权威态被丢弃 → 后续落库再把过期态固化。
+ *   （实测 2026-12-20：sys_sprite_generate 刚生成的图库条目在 LLM 窗口后消失。）
+ *
+ * 修法：写前重读行 → 只把 memoryWorker 合并进**新鲜** stateJson → 带 updateTime
+ * 条件的守门 UPDATE → 写后校验；没命中（期间又有写入者）则重读重试（≤3 次）。
+ * LLM 结果已在手，无需重跑；竞态窗口从「LLM 全程」缩到「读-写毫秒级」。
+ */
+export async function writeMemoryWorkerOnly(db: any, sessionId: string, memoryWorker: JsonRecord): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const cur = await db("t_gameSession").where({ sessionId }).first();
+    if (!cur) return;
+    const freshState = parseJsonSafe<JsonRecord>(cur.stateJson, {} as JsonRecord);
+    // 行内容解析不出对象 → 不动它（宁可丢本次记忆进度，也不冒整行覆盖风险）
+    if (!freshState || typeof freshState !== "object" || Array.isArray(freshState) || !Object.keys(freshState).length) return;
+    freshState.memoryWorker = memoryWorker;
+    const touched = nowTs();
+    await db("t_gameSession")
+      .where({ sessionId, updateTime: Number(cur.updateTime || 0) })
+      .update({ stateJson: toJsonText(freshState, {}), updateTime: touched });
+    // 写后校验（不依赖各驱动 update() 返回值语义）：updateTime 是我们写的 → 命中完成
+    const after = await db("t_gameSession").where({ sessionId }).first();
+    if (after && Number(after.updateTime || 0) === touched) return;
+  }
+}
+
 async function processSessionMemory(row: any) {
   const db = getGameDb();
   const sessionId = String(row?.sessionId || "").trim();
@@ -120,36 +154,24 @@ async function processSessionMemory(row: any) {
     // ★ t_role_memory 的写入由 refreshStoryMemoryBestEffort 内部统一负责
     //   （NarrativeOrchestrator.scheduleRoleMemoryPersist），这里不重复写。
 
-    state.memoryWorker = {
+    // ★ 2026-12-20：不再整行回写旧 state（见 writeMemoryWorkerOnly 注释）——
+    //   只把 memoryWorker 字段合并进行内**新鲜** state。
+    await writeMemoryWorkerOnly(db, sessionId, {
       ...workerState,
       lastProcessedMessageId: latestMessageId,
       lastProcessedMessageCreateTime: latestMessageTime,
       lastRunTime: nowTs(),
       lastError: "",
       lastResultSummary: String(memory?.summary || "").trim(),
-    };
-    await db("t_gameSession")
-      .where({ sessionId })
-      .update({
-        stateJson: toJsonText(state, {}),
-        // ★ 2026-11-21：补 updateTime（原本漏带）——PluginTickCore 影子缓存靠它探测
-        //   外部写入方；漏写会导致记忆 worker 的改动被 tick 的脏写门闸覆盖。
-        updateTime: nowTs(),
-      });
+    });
   } catch (err) {
-    state.memoryWorker = {
+    await writeMemoryWorkerOnly(db, sessionId, {
       ...workerState,
       lastProcessedMessageId,
       lastProcessedMessageCreateTime: Number(workerState.lastProcessedMessageCreateTime || 0),
       lastRunTime: nowTs(),
       lastError: (err as any)?.message || String(err),
-    };
-    await db("t_gameSession")
-      .where({ sessionId })
-      .update({
-        stateJson: toJsonText(state, {}),
-        updateTime: nowTs(),
-      });
+    });
   }
 }
 

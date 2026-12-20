@@ -51,6 +51,21 @@ export const PLUGIN_STATE_KEY = "plugin_state";
 const tickLocks = new Map<string, Promise<void>>();
 const slowLocks = new Map<string, Promise<void>>();
 
+/* ★ 2026-12-20：会话动作队列的**积压指标**（通用运行时能力，插件无关）。
+     · waitMs = 本次 action 入队 → 开始执行的等待时长（排队造成的排序等待）
+     · execMs = 开始执行 → 完成的执行时长
+     · depth  = 执行时队列里还排着几个（含自己）
+   占比 = waitMs / (waitMs + execMs) = 「这次操作有多少时间花在排队上」。
+   前端 HUD 用它在网络延迟旁显示「积压」（用户 2026-12-20 要求）。 */
+const queueDepth = new Map<string, number>();
+/** 每个 session 最近一次的队列指标 */
+const queueMetrics = new Map<string, { waitMs: number; execMs: number; depth: number }>();
+
+/** 取某 session 最近的队列指标（回包顶层 __rt 用） */
+export function getQueueMetrics(sessionId: string): { waitMs: number; execMs: number; depth: number } | null {
+  return queueMetrics.get(sessionId) || null;
+}
+
 /** ★ 2026-12-13（批次5）：状态修订号（scope → rev）。
  *   旁路维护，**不进 plugin_state**（进 state 会破坏 O1 无变化判定 → 304 失效）。
  *   用途：检测「基于陈旧基线的并发写」，为后续放开并发写提供依据。 */
@@ -60,7 +75,19 @@ const stateRevs = new Map<string, number>();
 export function withSessionLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
   const prev = tickLocks.get(sessionId) || Promise.resolve();
   let next: Promise<T>;
-  const run = async () => fn();
+  const enqueuedAt = Date.now();
+  queueDepth.set(sessionId, (queueDepth.get(sessionId) || 0) + 1);
+  const run = async () => {
+    const startedAt = Date.now();
+    const depth = queueDepth.get(sessionId) || 1;
+    const t0 = Date.now();
+    try {
+      return await fn();
+    } finally {
+      queueMetrics.set(sessionId, { waitMs: startedAt - enqueuedAt, execMs: Date.now() - t0, depth });
+      queueDepth.set(sessionId, Math.max(0, (queueDepth.get(sessionId) || 1) - 1));
+    }
+  };
   next = prev.then(run, run).finally(() => {
     if (tickLocks.get(sessionId) === next) tickLocks.delete(sessionId);
   });
@@ -72,7 +99,19 @@ export function withSessionLock<T>(sessionId: string, fn: () => Promise<T>): Pro
 export function withSlowLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
   const prev = slowLocks.get(sessionId) || Promise.resolve();
   let next: Promise<T>;
-  const run = async () => fn();
+  const enqueuedAt = Date.now();
+  queueDepth.set(sessionId, (queueDepth.get(sessionId) || 0) + 1);
+  const run = async () => {
+    const startedAt = Date.now();
+    const depth = queueDepth.get(sessionId) || 1;
+    const t0 = Date.now();
+    try {
+      return await fn();
+    } finally {
+      queueMetrics.set(sessionId, { waitMs: startedAt - enqueuedAt, execMs: Date.now() - t0, depth });
+      queueDepth.set(sessionId, Math.max(0, (queueDepth.get(sessionId) || 1) - 1));
+    }
+  };
   next = prev.then(run, run).finally(() => {
     if (slowLocks.get(sessionId) === next) slowLocks.delete(sessionId);
   });
