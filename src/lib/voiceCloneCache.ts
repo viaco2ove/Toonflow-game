@@ -132,7 +132,7 @@ function cacheFileName(cacheKey: string, ext: string): string {
 
 /** 缓存文件的 OSS 相对路径。 */
 export function getVoiceCloneCacheFilePath(userId: number, cacheKey: string, ext: string): string {
-  return `/${getVoiceCloneCacheDir(userId)}/${cacheFileName(cacheKey, ext)}`;
+  return `${getVoiceCloneCacheDir(userId)}/${cacheFileName(cacheKey, ext)}`;
 }
 
 /**
@@ -187,11 +187,12 @@ const lastPruneAt = new Map<number, number>();
  * 清理缓存：先删过期文件，仍超容量则按最旧淘汰。
  *
  * 频率控制：同一用户最多 60 秒做一次，避免每次写入都全量 stat 目录。
+ * @param force 忽略频率限制（手动/测试触发时用）。
  */
-export async function pruneVoiceCloneCache(userId: number): Promise<{ removed: number; bytes: number }> {
+export async function pruneVoiceCloneCache(userId: number, force = false): Promise<{ removed: number; bytes: number }> {
   const now = Date.now();
   const last = lastPruneAt.get(userId) || 0;
-  if (now - last < PRUNE_MIN_INTERVAL_MS) return { removed: 0, bytes: 0 };
+  if (!force && now - last < PRUNE_MIN_INTERVAL_MS) return { removed: 0, bytes: 0 };
   lastPruneAt.set(userId, now);
 
   const dirAbs = oss.getLocalFilePath(`/${getVoiceCloneCacheDir(userId)}`);
