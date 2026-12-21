@@ -5180,6 +5180,15 @@ function evaluateInventoryInput(
 }
 
 /**
+ * ★ 2026-12-21：最近一次已打印的角色清单签名。
+ *
+ * buildMiniGameRoleOptions 每次 /plugin/tick 都会被调用（PluginExecutionContext），
+ * 原来无条件打一行 INFO → 一天 12,489 行 / 5MB，而内容几乎完全一样。
+ * 现在只在「清单内容变化」时打一行（同一会话内首次 + 角色增减时）。
+ */
+let lastRolesLogSignature = "";
+
+/**
  * 小游戏可选角色清单：用户 + 当前在场 NPC。
  * 供插件选人面板（参展 / 观战 / 敌对）与 2.5D 战场渲染使用。
  *
@@ -5188,8 +5197,10 @@ function evaluateInventoryInput(
  *   而前端开局走的 /plugin/tick 路由填的是 `publicState.roles`（上次存档的 state）
  *   → 首次进入时为空 → 插件 init 拿到空 roles → 选人面板一个角色都没有。
  *   （表现为「退出再进一次就好了」：第二次 prev 里已有 roles。）
+ *
+ * @param logKey 去重键（一般是 sessionId）：同一个会话内同一份清单只打一次日志。
  */
-export function buildMiniGameRoleOptions(state: JsonRecord | undefined): Array<Record<string, unknown>> {
+export function buildMiniGameRoleOptions(state: JsonRecord | undefined, logKey = ""): Array<Record<string, unknown>> {
   const root = asRecord(state || {});
   const out: Array<Record<string, unknown>> = [];
   const pushRole = (raw: JsonRecord, fallbackRoleType: string) => {
@@ -5217,14 +5228,21 @@ export function buildMiniGameRoleOptions(state: JsonRecord | undefined): Array<R
   // ★ 2026-10-21：选人面板角色注入日志（排查「开局后选人界面没有可选角色」）。
   //   roles 来自宿主注入插件的 ctx.roles → entry.init 的 state.roles → 前端三组 chips。
   //   为空时顺着 root.player / root.npcs（故事运行时角色）继续往上游查 worldRoles。
+  // ★ 2026-12-21：改为「内容变化才打」——本函数每 tick 调一次，无脑打会刷爆日志。
   const brief = out.map((r) => `${String(r.name)}[${String(r.roleType)}]`).join("、");
-  console.info(
-    `[minigame roles] 故事运行时角色 → 插件选人列表：` +
-    `player=${scalarText(asRecord(root.player).name) || "(无)"} ` +
-    `npcs=${Object.keys(npcs).length}([${Object.keys(npcs).join(",")}]) → ${out.length} 个${out.length ? " → " + brief : ""}`,
-  );
-  if (!out.length) {
-    console.warn("[minigame roles] ⚠️ 注入插件的角色列表为空——选人面板将没有任何可选角色（检查 ctx.state.player/npcs 与 world.settings.roles）");
+  const signature = `${logKey}#${out.length}#${brief}`;
+  if (signature !== lastRolesLogSignature) {
+    lastRolesLogSignature = signature;
+    console.info(
+      `[minigame roles] 故事运行时角色 → 插件选人列表：` +
+      `player=${scalarText(asRecord(root.player).name) || "(无)"} ` +
+      `npcs=${Object.keys(npcs).length}([${Object.keys(npcs).join(",")}]) → ${out.length} 个${out.length ? " → " + brief : ""}`,
+    );
+    // 完整角色对象（含 skills / 参数卡 / 头像路径）：仅在打开大载荷开关时输出
+    DebugLogUtil.logVerbosePayload("mini_game:roles", JSON.stringify(out));
+    if (!out.length) {
+      console.warn("[minigame roles] ⚠️ 注入插件的角色列表为空——选人面板将没有任何可选角色（检查 ctx.state.player/npcs 与 world.settings.roles）");
+    }
   }
   return out;
 }
@@ -5761,7 +5779,7 @@ const RULEBOOKS: Record<string, MiniGameRulebook> = {
           manifest,
           userId: ctx.userId,
           sessionId,
-          roles: buildMiniGameRoleOptions(ctx?.state),
+          roles: buildMiniGameRoleOptions(ctx?.state, String(sessionId || "")),
           playerCard: asRecord(asRecord(ctx?.state?.player).parameterCardJson),
           worldBookDigest,
           // ★ v6：当前世界身份（故事绑定视觉地图模板，entry.init 即注入会话 map_visual）
@@ -5786,7 +5804,7 @@ const RULEBOOKS: Record<string, MiniGameRulebook> = {
       const actions = Array.isArray(initResult.actions) ? initResult.actions.map(String) : [];
       // ★ 角色候选（参展 / 观战 / 敌对）与用户参数卡：
       //   实时类插件（2.5D 动作游戏）需要用户的技能、物品、金钱、经验作为输入。
-      const roles = buildMiniGameRoleOptions(ctx?.state);
+      const roles = buildMiniGameRoleOptions(ctx?.state, String(sessionId || ""));
       const playerCard = asRecord(asRecord(ctx?.state?.player).parameterCardJson);
       return {
         session_id: sessionId,

@@ -519,6 +519,18 @@ class OSS {
       return false;
     }
   }
+
+  /**
+   * 解析相对路径对应的**本地绝对路径**（只读用途：stat / 直接读文件）。
+   *
+   * 用途：语音克隆的落盘缓存需要按「文件身份（路径 + 大小 + mtime）」识别同一份参考音频，
+   * 这样命中缓存时连音频内容都不用读、更不用重新 base64 编码。
+   *
+   * @param userRelPath 用户传入的相对文件路径（使用 / 作为分隔符）
+   */
+  getLocalFilePath(userRelPath: string): string {
+    return resolveSafeLocalPath(userRelPath, this.rootDir);
+  }
 }
 
 export default new OSS();

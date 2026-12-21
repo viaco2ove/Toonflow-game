@@ -242,7 +242,7 @@ export async function preparePluginExecutionContext(
   //   正确来源：故事运行时的 state.player + state.npcs（与
   //   MiniGameController.setup 里 buildMiniGameRoleOptions(ctx.state) 同源）。
   //   兜底仍保留 publicState.roles（存档里有就直接用）。
-  const liveRoles = buildMiniGameRoleOptions(state as any);
+  const liveRoles = buildMiniGameRoleOptions(state as any, String(sessionId || ""));
   const storedRoles = Array.isArray(publicState.roles) ? publicState.roles : [];
   const ctxRoles = liveRoles.length ? liveRoles : storedRoles;
   if (!liveRoles.length && !storedRoles.length) {

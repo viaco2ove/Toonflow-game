@@ -50,6 +50,85 @@ export class DebugLogUtil {
   }
 
   /**
+   * ★ 大载荷详细日志开关（2026-12-21）。
+   *
+   * 为什么需要这个独立开关：
+   * - 有些日志会把**整份大对象**原样 dump（语音预览的 base64 音频、整张角色表），
+   *   经 logger.ts 的 JSON.stringify 后单行可达 MB 级，一天能把日志撑到几十 MB；
+   * - 但这些日志正是排障时最需要的东西，**不能一砍了之**（否则线上出问题只能瞎猜）。
+   *
+   * 所以做法是「默认打摘要 + 开关打开才打完整载荷」：
+   * - 摘要始终保留关键字段（错误码 / HTTP 状态 / requestId / URL / 载荷字节数 / 角色名与数量），
+   *   排障时先看摘要，摘要不够再打开开关看全文；
+   * - 开关打开不影响 DEBUG 级别判定（可在生产环境临时开）。
+   *
+   * 开关来源（优先级从高到低）：
+   * 1. **运行时开关文件**：`<日志目录>/.verbose_payload`，内容 `1`/`on`/`true` = 开，
+   *    `0`/`off`/`false` = 关。**无需重启后端**，排障时直接写文件即时生效（3 秒内）。
+   * 2. **环境变量** `LOG_VERBOSE_PAYLOAD=1/0`（进程启动时读取，永久生效）。
+   * 3. 都没有 → 关（只打摘要）。
+   */
+  static isVerbosePayloadEnabled(): boolean {
+    const fileFlag = DebugLogUtil.readVerboseFlagFile();
+    if (fileFlag !== null) return fileFlag;
+    const env = String(process.env.LOG_VERBOSE_PAYLOAD || "").trim().toLowerCase();
+    if (!env) return false;
+    if (env === "0" || env === "off" || env === "false" || env === "no") return false;
+    return true;
+  }
+
+  /**
+   * 打印「大载荷」的完整内容：仅在开关打开时输出。
+   *
+   * 用途：
+   * - 与 `DebugLogUtil.log`（受 LOG_LEVEL=DEBUG 管控）配套：**摘要**走 log，
+   *   **完整载荷**走本方法，开关独立于 DEBUG 级别，生产环境也能临时打开；
+   * - 仍受 tag 黑/白名单约束，避免绕过既有的日志过滤口径。
+   */
+  static logVerbosePayload(tag: string, payload: unknown): void {
+    if (!DebugLogUtil.isVerbosePayloadEnabled()) return;
+    if (!DebugLogUtil.shouldLogTag(tag)) return;
+    console.log(`[${tag}]`, payload);
+  }
+
+  /** 运行时开关文件的读取结果缓存（3 秒 TTL，避免每条日志都 stat 磁盘）。 */
+  private static verboseFlagCache: { at: number; value: boolean | null } | null = null;
+  /** 运行时开关文件缓存有效期（毫秒）。 */
+  private static readonly VERBOSE_FLAG_TTL_MS = 3000;
+
+  /**
+   * 解析日志目录（与 logger.ts 的写入目录保持一致）。
+   * 注意：这里刻意不 import logger.ts，避免为了读一个开关文件就把 console 劫持提前触发。
+   */
+  private static resolveLogDir(): string {
+    const configured = String(process.env.LOG_PATH || "").trim().replace(/^['"]|['"]$/g, "");
+    if (!configured) return path.join(process.cwd(), "logs");
+    return path.isAbsolute(configured) ? configured : path.resolve(process.cwd(), configured);
+  }
+
+  /**
+   * 读取运行时开关文件；文件不存在返回 null（表示「未设置」，交给环境变量决定）。
+   */
+  private static readVerboseFlagFile(): boolean | null {
+    const now = Date.now();
+    const cached = DebugLogUtil.verboseFlagCache;
+    if (cached && now - cached.at < DebugLogUtil.VERBOSE_FLAG_TTL_MS) return cached.value;
+    let value: boolean | null = null;
+    try {
+      const flagPath = path.join(DebugLogUtil.resolveLogDir(), ".verbose_payload");
+      if (fs.existsSync(flagPath)) {
+        const raw = fs.readFileSync(flagPath, "utf8").trim().toLowerCase();
+        // 空文件视为「开」（echo > file 就能打开）
+        value = raw === "" ? true : !(raw === "0" || raw === "off" || raw === "false" || raw === "no");
+      }
+    } catch {
+      value = null;
+    }
+    DebugLogUtil.verboseFlagCache = { at: now, value };
+    return value;
+  }
+
+  /**
    * 判断某个 tag 是否应该被打印（基于 debugLogConfig 的黑/白名单 + 前缀匹配）。
    *
    * 规则：

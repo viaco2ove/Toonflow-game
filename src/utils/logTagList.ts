@@ -21,6 +21,8 @@ export const logTagList = [
   "story:orchestrator:stats", // 编排师 token 统计
   "story:orchestrator:result", // 编排结果
   "story:orchestrator:minigame", // 小游戏编排接口结果
+  "story:orchestrator:runtimeStoryRoles", // 运行时角色清单摘要（完整角色表走大载荷开关）
+  "story:orchestrator:rolesMaped", // 合并运行时覆盖后的角色清单摘要
   "story:orchestrate_options:stats", // 编排候选 stats
   "story:next_plan:stats", // 下一轮编排计划 held / 延迟提升
 
@@ -57,6 +59,7 @@ export const logTagList = [
   "story:mini_game:stats", // 小游戏 token 统计（参考 story:orchestrator:stats）
   "story:mini_game:speech:error", // 小游戏发言异常
   "mini_game:rule_book", // 规则说明回合
+  "mini_game:roles", // 插件选人列表（完整角色对象走大载荷开关）
   "mini_game:user:enter", // 用户进入小游戏回合
   "mini_game:user_turn", // 用户回合
   "mini_game:user_abort", // 小游戏退出回合

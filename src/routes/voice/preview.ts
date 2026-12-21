@@ -40,6 +40,7 @@ import { mixPcmWavBuffers } from "@/lib/wavMix";
 import { normalizeAudioBufferToPcmWav } from "@/lib/audioNormalize";
 import { v4 as uuidv4 } from "uuid";
 import { DebugLogUtil } from "@/utils/debugLogUtil";
+import { summarizeAxiosError, payloadSize } from "@/utils/logSummary";
 
 const router = express.Router();
 
@@ -68,6 +69,22 @@ function trimText(input?: unknown): string {
  */
 function isVoicePreviewDebugEnabled(): boolean {
   return String(process.env.LOG_LEVEL || "").trim().toUpperCase() === "DEBUG";
+}
+
+/**
+ * 把错误压成可读摘要。
+ *
+ * ★ 2026-12-21：这里原来直接 `console.error("[voice] preview failed", { err })`，
+ *   而 err 是 AxiosError —— 经 logger.ts 的 JSON.stringify 后，
+ *   config.data（base64 参考音频）与 response.data（base64 音频）会被整段写进日志，
+ *   单行近 1MB，一天几十行就能把日志撑到几十 MB（实测占总日志 64%）。
+ *
+ *   现在默认只打摘要：保留排障真正要看的字段（错误码 / HTTP 状态 / requestId / URL /
+ *   载荷体积），需要看完整报文时打开大载荷开关
+ *   （见 DebugLogUtil.isVerbosePayloadEnabled：写 <日志目录>/.verbose_payload 即可即时生效）。
+ */
+function summarizePreviewError(err: unknown): Record<string, unknown> {
+  return summarizeAxiosError(err, (e) => axios.isAxiosError(e));
 }
 
 function normalizePreviewFormat(input?: unknown): string {
@@ -2333,19 +2350,40 @@ router.post(
         };
       } else if (manufacturer === "xiaomimimo") {
         const { synthesizeXiaomiMimoTtsBuffer, synthesizeXiaomiMimoVoiceCloneBuffer } = await import("@/lib/xiaomiMimoVoice");
+        const { resolveReferenceAudioIdentity, buildVoiceCloneCacheKey, readVoiceCloneCache, writeVoiceCloneCache } =
+          await import("@/lib/voiceCloneCache");
         const outFormat = String(payload.format || "mp3").trim().toLowerCase() || "mp3";
         if (mode === "clone") {
-          const refBuffer = await loadReferenceAudioBuffer(resolvedReferenceAudioSource);
-          const result = await synthesizeXiaomiMimoVoiceCloneBuffer({
-            apiKey: String(config.apiKey || "").trim(),
-            baseUrl: String(config.baseUrl || "").trim(),
-            model: String(config.model || "mimo-v2.5-tts-voiceclone").trim(),
-            text: String(text || "").trim(),
-            referenceAudioBuffer: refBuffer,
-            referenceAudioMime: "audio/mpeg",
-            format: outFormat,
-          });
-          sourceUrl = await persistPreviewAudioBuffer(userId, result.buffer, outFormat);
+          // ★ 2026-12-21：合成结果落盘缓存（详见 lib/voiceCloneCache.ts）。
+          //   小米 voiceclone 是无状态接口：每次合成都必须带完整参考音频（实测 ~827KB base64），
+          //   单次 17+ 秒且容易触发上游 429；失败时错误日志还会把这份请求体整份 dump 出来。
+          //   这里把「同一份参考音频 + 同一段文本」的合成结果缓存到磁盘：
+          //     命中 → 连参考音频都不读、不做 base64 编码、**完全不产生上游请求**；
+          //     未命中 → 合成一次并写盘，下次直接命中。
+          const cloneModel = String(config.model || "mimo-v2.5-tts-voiceclone").trim();
+          const cloneText = String(text || "").trim();
+          const refIdentity = await resolveReferenceAudioIdentity(resolvedReferenceAudioSource);
+          const cacheKey = buildVoiceCloneCacheKey({ model: cloneModel, refIdentity, format: outFormat, text: cloneText });
+          const cachedClone = await readVoiceCloneCache(userId, cacheKey, outFormat);
+          if (cachedClone) {
+            sourceUrl = cachedClone.filePath;
+            console.info(
+              `[voice] xiaomimimo clone 命中落盘缓存：${cachedClone.bytes} 字节（跳过上游请求）`,
+            );
+          } else {
+            const result = await synthesizeXiaomiMimoVoiceCloneBuffer({
+              apiKey: String(config.apiKey || "").trim(),
+              baseUrl: String(config.baseUrl || "").trim(),
+              model: cloneModel,
+              text: cloneText,
+              // 懒加载：内存缓存命中时不会真的去读盘
+              referenceAudioBuffer: () => loadReferenceAudioBuffer(resolvedReferenceAudioSource),
+              referenceAudioIdentity: refIdentity,
+              referenceAudioMime: "audio/mpeg",
+              format: outFormat,
+            });
+            sourceUrl = await writeVoiceCloneCache(userId, cacheKey, outFormat, result.buffer);
+          }
         } else {
           const result = await synthesizeXiaomiMimoTtsBuffer({
             apiKey: String(config.apiKey || "").trim(),
@@ -2426,7 +2464,8 @@ router.post(
 
       res.status(200).send(success({ audioUrl, data }));
     } catch (err) {
-      console.error("[voice] preview failed", { err });
+      // ★ 2026-12-21：只打摘要，不再整份 dump AxiosError（单行近 1MB，日志暴涨主因）。
+      console.error("[voice] preview failed", summarizePreviewError(err));
       const axiosErr = axios.isAxiosError(err) ? err : null;
       const upstreamCode = trimText(axiosErr?.response?.data?.code);
       const upstreamMessage = trimText(axiosErr?.response?.data?.message);
@@ -2448,6 +2487,9 @@ router.post(
         responseMessage = responseMessage || upstreamMessage || "语音预览请求无效";
       }
       // 打印更详细的错误信息
+      // ★ 2026-12-21：requestBody / responseData 里是 base64 音频，整份写入会让单行涨到近 1MB
+      //   （实测这两条 dump 占全天日志 64%）。这里默认只报体积，
+      //   完整报文交给大载荷开关按需打印（写 <日志目录>/.verbose_payload 即时生效，无需重启）。
       console.error("[voice] preview failed", {
         ...debugContext,
         message: responseMessage,
@@ -2459,12 +2501,20 @@ router.post(
               statusText: axiosErr.response?.statusText,
               method: axiosErr.config?.method,
               url: axiosErr.config?.url,
-              requestBody: axiosErr.config?.data,
-              responseData: axiosErr.response?.data,
+              requestBytes: payloadSize(axiosErr.config?.data),
+              responseBytes: payloadSize(axiosErr.response?.data),
               requestId: axiosErr.response?.headers?.["x-acs-request-id"] || axiosErr.response?.headers?.["x-request-id"],
             }
           : null,
       });
+      // 完整报文（含 base64 音频）：仅在打开大载荷开关时输出
+      if (DebugLogUtil.isVerbosePayloadEnabled()) {
+        console.error("[voice] preview failed (verbose)", {
+          err,
+          requestBody: axiosErr?.config?.data,
+          responseData: axiosErr?.response?.data,
+        });
+      }
       res.status(responseStatus).send(error(responseMessage));
     }
   },

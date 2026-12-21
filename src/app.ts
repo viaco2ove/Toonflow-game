@@ -17,6 +17,7 @@ import { enforceResourceIsolation } from "@/middleware/resourceIsolation";
 import { startSessionMemoryWorker, stopSessionMemoryWorker } from "@/modules/game-runtime/services/SessionMemoryWorker";
 import { syncBundledVoicePresetSeeds } from "@/lib/voicePresetSeeds";
 import { dbBootstrapReady } from "@/utils/db";
+import { DebugLogUtil } from "@/utils/debugLogUtil";
 import { startMossTtsServe, isMossTtsServeEnabled, stopMossTtsServe } from "@/lib/localMossTts";
 import { startQwen060OnBoot, isQwen060BootEnabled } from "@/lib/localQwen060";
 import { startEmbedOnBoot, isEmbedBootEnabled } from "@/lib/localEmbed";
@@ -133,8 +134,14 @@ export default async function startServe(randomPort: Boolean = false) {
 
   app.use(async (req, res, next) => {
     // 白名单路径：/other/* 全部放行（这些接口本身就不需要 token）
-    console.debug("[auth-debug]", req.method, req.path, "startsWith-other:", req.path.startsWith("/other/"));
-    if (req.path.startsWith("/other/")) return next();
+    // ★ 2026-12-21：原来**每个请求**都打一行（一天 17,119 行 / 1.4MB），生产 LOG_LEVEL=INFO 也照打。
+    //   只保留「命中白名单」这个有诊断价值的场景，并按 DEBUG 开关输出。
+    if (req.path.startsWith("/other/")) {
+      if (DebugLogUtil.isDebugLogEnabled()) {
+        console.debug("[auth-debug] 白名单放行:", req.method, req.path);
+      }
+      return next();
+    }
 
     // 从 header 或 query 参数获取 token
     const rawToken = req.headers.authorization || (req.query.token as string) || "";

@@ -60,6 +60,9 @@ DebugLogUtil.log("story:memory:storyInfo"," sync_after", JSON.stringify({
 [story:mini_game:agent]: AI故事-小游戏agent 日志
 [story:mini_game:stats]: AI故事-小游戏agent token 统计（参考[story:orchestrator:stats]）
 [story:mini_game:agent] 识别到小游戏
+[story:orchestrator:runtimeStoryRoles]: 运行时角色清单摘要（数量/类型分布/名字）。完整角色表走大载荷开关
+[story:orchestrator:rolesMaped]: 合并运行时覆盖后的角色清单摘要。完整角色表走大载荷开关
+[mini_game:roles]: 插件选人列表的完整角色对象（走大载荷开关）。摘要行 `[minigame roles]` 按会话去重，同一份清单只打一次
 [voice-preview] 语音生成相关
 
 [story:intent:analysis]: AI故事-意图分析相关日志
@@ -172,6 +175,35 @@ node scripts/generateWorldClockSummary.js logs/app-2026-07-22.log
 ## @记忆管理 日志
 如 @记忆管理 睡觉恢复
 
+
+## 大载荷开关（LOG_VERBOSE_PAYLOAD / .verbose_payload）
+有些日志会把**整份大对象** dump 出来（语音预览的 base64 音频、整张角色表、完整角色对象），
+经 logger.ts 的 JSON.stringify 落到文件里单行可达 MB 级，一天能把日志撑到几十 MB
+（实测 79.5MB/天，其中 64% 是语音预览那两条 dump）。
+
+现在的做法是「**默认只打摘要，完整载荷交给开关按需打印**」：
+- 摘要始终保留排障要看的字段（错误码 / HTTP 状态 / requestId / URL / 载荷字节数 / 角色名与数量）；
+- 需要看完整报文时打开开关，**无需重启后端**。
+
+开关来源（优先级从高到低）：
+1. **运行时开关文件**：`<日志目录>/.verbose_payload`（日志目录 = `LOG_PATH`，默认 `logs/`）
+   内容 `1`/`on`/`true` = 开，`0`/`off`/`false` = 关。**3 秒内生效**。
+   ```powershell
+   echo 1 > 'D:\Users\viaco\tools\Toonflow-game\toonflow-game-app\logs\.verbose_payload'   # 开
+   echo 0 > 'D:\Users\viaco\tools\Toonflow-game\toonflow-game-app\logs\.verbose_payload'   # 关
+   Remove-Item 'D:\Users\viaco\tools\Toonflow-game\toonflow-game-app\logs\.verbose_payload' # 交回环境变量决定
+   ```
+2. **环境变量** `LOG_VERBOSE_PAYLOAD=1/0`（进程启动时读取，永久生效）。
+3. 都没有 → 关（只打摘要）。
+
+代码入口：[debugLogUtil.ts](../../src/utils/debugLogUtil.ts) 的
+`DebugLogUtil.isVerbosePayloadEnabled()` / `DebugLogUtil.logVerbosePayload(tag, payload)`，
+摘要工具在 [logSummary.ts](../../src/utils/logSummary.ts)（零依赖纯函数，可单测）。
+
+受开关影响的日志点：
+- `[voice] preview failed` —— 语音预览失败（AxiosError + base64 音频，单行近 1MB）
+- `[story:orchestrator:runtimeStoryRoles]` / `[story:orchestrator:rolesMaped]` —— 整张角色表
+- `[mini_game:roles]` —— 插件选人列表的完整角色对象（摘要行本身按会话去重，不再每 tick 刷屏）
 
 ## 前端 debug 日志
 import { WebDebugLogUtil } from "../../utils/WebDebugLogUtil";

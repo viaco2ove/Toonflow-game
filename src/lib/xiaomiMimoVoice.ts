@@ -115,36 +115,64 @@ export async function synthesizeXiaomiMimoVoiceCloneBuffer(options: {
   baseUrl?: string | null;
   model?: string | null;
   text: string;
-  referenceAudioBuffer: Buffer;
+  /**
+   * 参考音频内容。
+   * 传函数则**懒加载**：内存缓存命中时根本不会去读盘 / 下载 / base64 编码。
+   */
+  referenceAudioBuffer?: Buffer | (() => Promise<Buffer>);
+  /**
+   * 参考音频身份指纹（路径+大小+mtime / URL / data URI 的 sha1）。
+   *
+   * 有了它就不必对音频内容做 sha1（几百 KB 一次哈希），缓存键也能跨进程稳定；
+   * 详见 lib/voiceCloneCache.ts 的 resolveReferenceAudioIdentity。
+   */
+  referenceAudioIdentity?: string;
   referenceAudioMime?: string | null;
   format?: "wav" | "mp3" | string;
 }): Promise<{ buffer: Buffer; model: string }> {
   const model = trimText(options.model) || "mimo-v2.5-tts-voiceclone";
   const text = trimText(options.text);
   if (!text) throw new Error("xiaomimimo TTS 文本不能为空");
-  if (!options.referenceAudioBuffer?.length) throw new Error("xiaomimimo 克隆需要参考音频");
   const format = trimText(options.format) || "wav";
 
-  // 缓存键：以参考音频 hash + 模型 + 文本 + 格式 唯一标识一次合成
-  // xiaomimimo voiceclone API 是无状态的，每次合成都要带完整参考音频，单次 17+ 秒且容易触发 429。
-  // 同一段台词 + 同一参考音频在 5 分钟内复用上次合成结果，避免重复 API 调用。
-  const refHash = createHash("sha1").update(options.referenceAudioBuffer).digest("hex").slice(0, 16);
-  const cacheKey = `${model}|${refHash}|${format}|${text}`;
+  // 参考音频按需加载：缓存命中时一次都不读盘
+  let loadedBuffer: Buffer | null = null;
+  const loadReferenceBuffer = async (): Promise<Buffer> => {
+    if (loadedBuffer) return loadedBuffer;
+    const src = options.referenceAudioBuffer;
+    const buf = typeof src === "function" ? await src() : src;
+    if (!buf?.length) throw new Error("xiaomimimo 克隆需要参考音频");
+    loadedBuffer = buf;
+    return buf;
+  };
+  if (!options.referenceAudioBuffer) throw new Error("xiaomimimo 克隆需要参考音频");
+
+  // 缓存键：以参考音频身份 + 模型 + 文本 + 格式 唯一标识一次合成
+  // xiaomimimo voiceclone API 是无状态的，每次合成都要带完整参考音频（实测 ~827KB base64），
+  // 单次 17+ 秒且容易触发 429。同一段台词 + 同一参考音频在 5 分钟内复用上次合成结果，
+  // 避免重复 API 调用；更长时间的复用交给 lib/voiceCloneCache.ts 的落盘缓存。
+  let refKey = trimText(options.referenceAudioIdentity);
+  if (!refKey) {
+    // 没给身份指纹时退回按内容哈希（需要先拿到 buffer）
+    refKey = createHash("sha1").update(await loadReferenceBuffer()).digest("hex").slice(0, 16);
+  }
+  const cacheKey = `${model}|${refKey}|${format}|${text}`;
   const cached = XIAOMI_CLONE_CACHE.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
-    console.log("[xiaomimimo clone] cache hit", { model, refHash, textLength: text.length, bufferBytes: cached.buffer.length });
+    console.log("[xiaomimimo clone] cache hit", { model, refKey, textLength: text.length, bufferBytes: cached.buffer.length });
     return { buffer: cached.buffer, model };
   }
 
   // inflight 去重：同一缓存键的并发请求复用同一个 Promise，避免前端 retry 时多次打 API
   const inflight = XIAOMI_CLONE_INFLIGHT.get(cacheKey);
   if (inflight) {
-    console.log("[xiaomimimo clone] inflight hit, await existing request", { model, refHash, textLength: text.length });
+    console.log("[xiaomimimo clone] inflight hit, await existing request", { model, refKey, textLength: text.length });
     return inflight;
   }
 
-  const voiceData = `data:${normalizeMime(options.referenceAudioMime)};base64,${options.referenceAudioBuffer.toString("base64")}`;
   const task = (async () => {
+    const referenceBuffer = await loadReferenceBuffer();
+    const voiceData = `data:${normalizeMime(options.referenceAudioMime)};base64,${referenceBuffer.toString("base64")}`;
     const data = await postChatCompletions({
       apiKey: options.apiKey,
       baseUrl: options.baseUrl,

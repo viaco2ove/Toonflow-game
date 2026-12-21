@@ -57,6 +57,7 @@ import {
   resolveSpeakerModeDecision,
 } from "@/modules/game-runtime/engines/SpeakerRouteEngine";
 import { DebugLogUtil } from "@/utils/debugLogUtil";
+import { summarizeRoleList } from "@/utils/logSummary";
 
 export interface RuntimeMessageInput {
   messageId?: number | null;
@@ -508,11 +509,23 @@ function findRuntimeNpcOverlay(runtimeState: JsonRecord, role: RuntimeStoryRole)
   return null;
 }
 
+/**
+ * 角色清单摘要（只用于日志）。
+ *
+ * ★ 2026-12-21：原来这里把整份角色表 JSON.stringify 后整条打进日志
+ *   （每个角色带 description / 参数卡，十几个人就有几十 KB），
+ *   一次会话刷两行（runtimeStoryRoles + rolesMaped）→ 一天 10MB 纯日志。
+ *   现在默认只打「数量 + 类型分布 + 名字」，完整角色表交给大载荷开关按需打印。
+ */
+function summarizeRuntimeStoryRoles(roles: RuntimeStoryRole[]): string {
+  return summarizeRoleList(roles);
+}
+
 // 合并基础角色与运行时覆盖，得到当前剧情真正可用的角色列表。
 export function runtimeStoryRoles(world: any, state?: JsonRecord | null): RuntimeStoryRole[] {
   const roles = worldRoles(world);
   const runtimeState = asRecord(state);
-  DebugLogUtil.log("story:orchestrator:runtimeStoryRoles", JSON.stringify(roles));
+  DebugLogUtil.log("story:orchestrator:runtimeStoryRoles", summarizeRuntimeStoryRoles(roles));
   const rolesMaped = roles.map((role) => {
     const rt = sanitizeRoleType(role.roleType);
     if (rt === "player") {
@@ -524,7 +537,9 @@ export function runtimeStoryRoles(world: any, state?: JsonRecord | null): Runtim
     // npc/system/general 统一用 NPC overlay（按 name/id 匹配）
     return applyRuntimeRoleOverlay(role, findRuntimeNpcOverlay(runtimeState, role));
   });
-  DebugLogUtil.log("story:orchestrator:rolesMaped", JSON.stringify(rolesMaped));
+  DebugLogUtil.log("story:orchestrator:rolesMaped", summarizeRuntimeStoryRoles(rolesMaped));
+  // 完整角色表：仅在打开大载荷开关（LOG_VERBOSE_PAYLOAD / .verbose_payload 文件）时输出
+  DebugLogUtil.logVerbosePayload("story:orchestrator:rolesMaped", JSON.stringify(rolesMaped));
   return rolesMaped;
 }
 
