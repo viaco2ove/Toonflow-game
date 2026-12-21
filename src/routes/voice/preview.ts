@@ -41,14 +41,26 @@ import { normalizeAudioBufferToPcmWav } from "@/lib/audioNormalize";
 import { v4 as uuidv4 } from "uuid";
 import { DebugLogUtil } from "@/utils/debugLogUtil";
 import { summarizeAxiosError, payloadSize } from "@/utils/logSummary";
+import { DiskKvCache, defaultDiskCachePath } from "@/lib/diskKvCache";
+import { resolveReferenceAudioIdentity } from "@/lib/voiceCloneCache";
 
 const router = express.Router();
 
 export type VoiceMode = "text" | "clone" | "mix" | "prompt_voice";
 type DirectAliyunCustomVoiceMode = Extract<VoiceMode, "clone" | "mix" | "prompt_voice">;
 
-const DIRECT_ALIYUN_CUSTOM_VOICE_CACHE = new Map<string, { voiceId: string; createdAt: number }>();
 const DIRECT_ALIYUN_CUSTOM_VOICE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+/**
+ * 阿里专属音色缓存（voice_id）。
+ *
+ * ★ 2026-12-21：原来只是**进程内存** Map，后端一重启缓存就空
+ *   → 下一次预览要把参考音频（几百 KB base64）重新上传给上游建一遍音色，
+ *   既浪费又容易触发上游限流。现在落盘，跨重启复用（见 lib/diskKvCache.ts）。
+ */
+const DIRECT_ALIYUN_CUSTOM_VOICE_CACHE = new DiskKvCache<string>(
+  defaultDiskCachePath("aliyun-custom-voice-cache.json"),
+  DIRECT_ALIYUN_CUSTOM_VOICE_CACHE_TTL_MS,
+);
 const DIRECT_ALIYUN_CUSTOM_VOICE_READY_RETRY_DELAYS_MS = [1500, 2500, 4000];
 const DIRECT_ALIYUN_SUPPORTED_SAMPLE_RATES = new Set([8000, 16000, 22050, 24000, 44100, 48000]);
 const DIRECT_AUDIO_CONTENT_TYPE_MAP: Record<string, string> = {
@@ -233,21 +245,13 @@ function buildDirectAliyunVoiceName(seed: string, maxLength: number): string {
   return `${raw.slice(0, headLength)}${hash}`.slice(0, maxLength);
 }
 
-function getDirectAliyunCustomVoiceCache(cacheKey: string): string {
-  const cached = DIRECT_ALIYUN_CUSTOM_VOICE_CACHE.get(cacheKey);
-  if (!cached) return "";
-  if (Date.now() - cached.createdAt > DIRECT_ALIYUN_CUSTOM_VOICE_CACHE_TTL_MS) {
-    DIRECT_ALIYUN_CUSTOM_VOICE_CACHE.delete(cacheKey);
-    return "";
-  }
-  return trimText(cached.voiceId);
+async function getDirectAliyunCustomVoiceCache(cacheKey: string): Promise<string> {
+  const cached = await DIRECT_ALIYUN_CUSTOM_VOICE_CACHE.get(cacheKey);
+  return trimText(cached || "");
 }
 
-function setDirectAliyunCustomVoiceCache(cacheKey: string, voiceId: string) {
-  DIRECT_ALIYUN_CUSTOM_VOICE_CACHE.set(cacheKey, {
-    voiceId,
-    createdAt: Date.now(),
-  });
+async function setDirectAliyunCustomVoiceCache(cacheKey: string, voiceId: string) {
+  await DIRECT_ALIYUN_CUSTOM_VOICE_CACHE.set(cacheKey, trimText(voiceId));
 }
 
 /**
@@ -919,6 +923,12 @@ function buildDirectAliyunCustomVoiceCacheKey(options: {
   targetModel: string;
   mode: DirectAliyunCustomVoiceMode;
   referenceAudioSource?: string;
+  /**
+   * 参考音频身份指纹（路径+大小+mtime / URL / data URI 的 sha1）。
+   * ★ 2026-12-21：没有它时，缓存键里塞的是**整段 base64 data URI**（几百 KB），
+   *   每次请求都要 JSON.stringify 出一大块再 sha1，白白吃 CPU 和内存。
+   */
+  referenceAudioIdentity?: string;
   promptText?: string;
   mixVoices?: Array<{ voiceId: string; weight?: number | null }>;
 }): string {
@@ -926,7 +936,7 @@ function buildDirectAliyunCustomVoiceCacheKey(options: {
     configId: options.configId,
     targetModel: trimText(options.targetModel),
     mode: options.mode,
-    referenceAudioSource: trimText(options.referenceAudioSource),
+    referenceAudioSource: trimText(options.referenceAudioIdentity) || trimText(options.referenceAudioSource),
     promptText: trimText(options.promptText),
     mixVoices: normalizeMixVoiceItems(options.mixVoices),
   }));
@@ -952,15 +962,18 @@ export async function createDirectAliyunCustomVoice(options: {
   const rawModel = options.ttsModel || options.config?.model;
   const targetModel = normalizeAliyunDirectTtsModel(trimText(rawModel));
   const requestedSampleRate = normalizePreviewSampleRate(options.sampleRate) || 24000;
+  // ★ 2026-12-21：缓存键改用「参考音频身份指纹」，不再把整段 base64 塞进去做 sha1。
+  const referenceAudioIdentity = await resolveReferenceAudioIdentity(options.referenceAudioSource);
   const cacheKey = buildDirectAliyunCustomVoiceCacheKey({
     configId: Number(options.config?.id || 0),
     targetModel,
     mode: options.mode,
     referenceAudioSource: options.referenceAudioSource,
+    referenceAudioIdentity,
     promptText: options.promptText,
     mixVoices: options.mixVoices,
   });
-  const cachedVoiceId = !options.bypassCache ? getDirectAliyunCustomVoiceCache(cacheKey) : "";
+  const cachedVoiceId = !options.bypassCache ? await getDirectAliyunCustomVoiceCache(cacheKey) : "";
   if (cachedVoiceId) {
     return { voiceId: cachedVoiceId, fresh: false, responseData: null };
   }
@@ -1106,7 +1119,7 @@ export async function createDirectAliyunCustomVoice(options: {
   if (!voiceId) {
     throw new Error("阿里云官方复刻/设计接口未返回 voice_id");
   }
-  setDirectAliyunCustomVoiceCache(cacheKey, voiceId);
+  await setDirectAliyunCustomVoiceCache(cacheKey, voiceId);
   return {
     voiceId,
     fresh: true,
@@ -2362,8 +2375,17 @@ router.post(
           //     未命中 → 合成一次并写盘，下次直接命中。
           const cloneModel = String(config.model || "mimo-v2.5-tts-voiceclone").trim();
           const cloneText = String(text || "").trim();
+          const cloneApiKey = String(config.apiKey || "").trim();
+          const cloneBaseUrl = String(config.baseUrl || "").trim();
           const refIdentity = await resolveReferenceAudioIdentity(resolvedReferenceAudioSource);
-          const cacheKey = buildVoiceCloneCacheKey({ model: cloneModel, refIdentity, format: outFormat, text: cloneText });
+          const cacheKey = buildVoiceCloneCacheKey({
+            model: cloneModel,
+            refIdentity,
+            format: outFormat,
+            text: cloneText,
+            // 区分不同上游账号/接入点，避免换账号后复用旧账号生成的音频
+            apiScope: sha1(`${cloneBaseUrl}|${cloneApiKey}`).slice(0, 16),
+          });
           const cachedClone = await readVoiceCloneCache(userId, cacheKey, outFormat);
           if (cachedClone) {
             sourceUrl = cachedClone.filePath;
@@ -2372,8 +2394,8 @@ router.post(
             );
           } else {
             const result = await synthesizeXiaomiMimoVoiceCloneBuffer({
-              apiKey: String(config.apiKey || "").trim(),
-              baseUrl: String(config.baseUrl || "").trim(),
+              apiKey: cloneApiKey,
+              baseUrl: cloneBaseUrl,
               model: cloneModel,
               text: cloneText,
               // 懒加载：内存缓存命中时不会真的去读盘

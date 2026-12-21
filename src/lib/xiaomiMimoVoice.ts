@@ -156,7 +156,10 @@ export async function synthesizeXiaomiMimoVoiceCloneBuffer(options: {
     // 没给身份指纹时退回按内容哈希（需要先拿到 buffer）
     refKey = createHash("sha1").update(await loadReferenceBuffer()).digest("hex").slice(0, 16);
   }
-  const cacheKey = `${model}|${refKey}|${format}|${text}`;
+  // 缓存键：模型 + 参考音频身份 + 上游账号 + 格式 + 文本
+  // （带上上游账号指纹，避免换账号后复用旧账号生成的音频）
+  const apiScope = createHash("sha1").update(trimText(options.apiKey)).digest("hex").slice(0, 8);
+  const cacheKey = `${model}|${refKey}|${apiScope}|${format}|${text}`;
   const cached = XIAOMI_CLONE_CACHE.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     console.log("[xiaomimimo clone] cache hit", { model, refKey, textLength: text.length, bufferBytes: cached.buffer.length });

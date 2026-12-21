@@ -205,6 +205,27 @@ node scripts/generateWorldClockSummary.js logs/app-2026-07-22.log
 - `[story:orchestrator:runtimeStoryRoles]` / `[story:orchestrator:rolesMaped]` —— 整张角色表
 - `[mini_game:roles]` —— 插件选人列表的完整角色对象（摘要行本身按会话去重，不再每 tick 刷屏）
 
+## 语音克隆「合成结果」落盘缓存
+`mimo-v2.5-tts-voiceclone` 是**无状态**接口：每次合成都必须把完整参考音频以 base64 data URI 带上
+（实测 **827KB/次**，官方上限 10MB，**只接受 data URI、不接受 URL**）。
+所以「把参考音频缓存起来」并不会让请求体变小 —— 协议就要求每次都带。
+唯一能省掉这 827KB 的办法是：**把合成结果缓存住，命中就不产生上游请求**。
+
+原先只有「进程内存 Map + 5 分钟 TTL」（lib/xiaomiMimoVoice.ts）：后端一重启就失效，
+同一段台词反复预览就反复重传（单次 17+ 秒，还容易触发上游 429）。
+
+现在（2026-12-21）改为**落盘缓存**：
+- 目录：`<UPLOAD_DIR>/user/<id>/game/voice-clone-cache/`，文件名 = 内容键（sha1），幂等；
+- 缓存键：`sha1(model | 参考音频身份 | 格式 | 文本 | 上游账号指纹)`；
+- 参考音频「身份」用 `路径 + 大小 + mtime`（磁盘文件）/ URL / `sha1(data URI)`，
+  **不读内容** → 命中时连参考音频都不用读盘，更不用重新 base64 编码；
+- TTL 默认 7 天（`VOICE_CLONE_CACHE_TTL_MS`），容量上限默认 512MB（`VOICE_CLONE_CACHE_MAX_BYTES`），超限按最旧淘汰；
+- 阿里百炼专属音色 voice_id 也改成落盘（`lib/diskKvCache.ts`，文件 `.cache/aliyun-custom-voice-cache.json`），
+  后端重启后不必重新上传参考音频；其缓存键同样改用身份指纹，不再把整段 base64 塞进 JSON 再 sha1。
+
+代码入口：[voiceCloneCache.ts](../../src/lib/voiceCloneCache.ts)、[diskKvCache.ts](../../src/lib/diskKvCache.ts)。
+验证脚本（临时，放 .cache/）：`.cache/tools/verify_voice_clone_cache.ts`。
+
 ## 前端 debug 日志
 import { WebDebugLogUtil } from "../../utils/WebDebugLogUtil";
 WebDebugLogUtil.log("resolveRuntimeVoiceUrl cached", cached);

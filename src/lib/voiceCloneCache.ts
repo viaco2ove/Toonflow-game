@@ -114,6 +114,8 @@ export function buildVoiceCloneCacheKey(options: {
   refIdentity?: string | null;
   format?: string | null;
   text?: string | null;
+  /** 上游账号/接入点的区分标识（baseUrl + apiKey 的哈希），避免换账号后复用旧音频。 */
+  apiScope?: string | null;
 }): string {
   return sha1(
     JSON.stringify({
@@ -121,6 +123,7 @@ export function buildVoiceCloneCacheKey(options: {
       ref: trimText(options.refIdentity),
       format: trimText(options.format).toLowerCase(),
       text: trimText(options.text),
+      apiScope: trimText(options.apiScope),
     }),
   );
 }
