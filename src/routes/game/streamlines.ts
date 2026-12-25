@@ -47,8 +47,63 @@ import {
   loadPublishedChapter,
   loadPublishedWorld,
 } from "@/modules/game-runtime/services/publishedRuntime";
+import { getStoryRuntimeSettings, resolvePublicContextSpeed } from "@/lib/storyRuntimeSettings";
 
 const router = express.Router();
+
+/**
+ * delta 分片大小：一次推给前端的字符数。
+ *
+ * 用途：模型有可能一口气吐完整句台词，如果原样推给前端，
+ * 前端会看到"啪"地一下全出来，失去流式观感。这里统一切成小片再推。
+ */
+const DELTA_CHUNK_SIZE = 12;
+
+/**
+ * delta 分片之间的间隔（毫秒）。
+ *
+ * 用途：控制出字速度，12 字 / 30ms ≈ 400 字/秒，跟真人说话速度接近。
+ */
+const DELTA_CHUNK_DELAY_MS = 30;
+
+/**
+ * 流式出字节奏参数（提示词配置页「模型调整」→ 上下文与速度）。
+ *
+ * - chunkSize：一次推给前端的字符数
+ * - chunkDelayMs：分片之间的间隔（毫秒）
+ */
+interface StreamPacing {
+  chunkSize: number;
+  chunkDelayMs: number;
+}
+
+/**
+ * 读取当前用户的流式出字节奏配置。
+ *
+ * 只跟「公共上下文与接口速度」有关：勾选了「使用公共配置」才走公共节奏；
+ * 没设置时沿用程序默认值（12 字 / 30ms），保证默认行为与改动前一致。
+ */
+async function resolveStreamPacing(userId: number): Promise<StreamPacing> {
+  try {
+    const settings = await getStoryRuntimeSettings(userId);
+    const resolved = resolvePublicContextSpeed(settings);
+    return {
+      chunkSize: Number(resolved.chunkSize ?? DELTA_CHUNK_SIZE),
+      chunkDelayMs: Number(resolved.chunkDelayMs ?? DELTA_CHUNK_DELAY_MS),
+    };
+  } catch (err) {
+    return { chunkSize: DELTA_CHUNK_SIZE, chunkDelayMs: DELTA_CHUNK_DELAY_MS };
+  }
+}
+
+/**
+ * 等待指定毫秒。
+ *
+ * 用途：流式分片节流用，避免在 for 循环里写死 setTimeout 造成类型问题。
+ */
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+}
 
 /**
  * 把完整台词拆成较小的流式片段，便于前端逐段显示。
@@ -70,6 +125,19 @@ function splitTextIntoChunks(text: string): string[] {
 }
 
 /**
+ * 判断一个"句子片段"是否只是标点/引号，没有任何可朗读内容。
+ *
+ * 用途：
+ * - 模型台词里经常带直引号（"…"），按标点切句时引号会独立成段；
+ * - 这种片段推给前端后会被送去 TTS 合成，等于白合成一段"引号"语音，还会拖慢播放。
+ */
+function isPunctuationOnlySentence(text: string): boolean {
+  const value = String(text || "").trim();
+  if (!value) return true;
+  return /^[\s"'“”‘’「」『』（）()\[\]【】…—\-~～·.,，。!！?？;；:：、*#]+$/.test(value);
+}
+
+/**
  * 从分片缓冲里提取完整句子事件，给前端做逐句高亮或字幕显示。
  */
 function collectSentenceEvents(buffer: string, chunk: string) {
@@ -80,7 +148,8 @@ function collectSentenceEvents(buffer: string, chunk: string) {
     if (!matched) break;
     const sentence = matched[0].trim();
     nextBuffer = nextBuffer.slice(matched[0].length);
-    if (sentence) {
+    // 纯标点/引号的片段直接丢弃，不推给前端做 TTS。
+    if (sentence && !isPunctuationOnlySentence(sentence)) {
       sentences.push(sentence);
     }
   }
@@ -88,6 +157,46 @@ function collectSentenceEvents(buffer: string, chunk: string) {
     buffer: nextBuffer,
     sentences,
   };
+}
+
+/**
+ * 把一段文本按小片、带节流地推成 delta 事件。
+ *
+ * 用途：让"一次性拿到的全文"也能呈现逐段冒字的效果。
+ */
+async function writeDeltaChunks(res: express.Response, text: string, pacing?: StreamPacing): Promise<void> {
+  const value = String(text || "");
+  if (!value) return;
+  const chunkSize = Math.max(1, Number(pacing?.chunkSize ?? DELTA_CHUNK_SIZE));
+  const chunkDelayMs = Math.max(0, Number(pacing?.chunkDelayMs ?? DELTA_CHUNK_DELAY_MS));
+  for (let i = 0; i < value.length; i += chunkSize) {
+    writeStreamLine(res, { type: "delta", data: { text: value.slice(i, i + chunkSize) } });
+    await sleepMs(chunkDelayMs);
+  }
+}
+
+/**
+ * 把最终正文整体推给前端（delta + sentence）。
+ *
+ * 用途：
+ * - 模型一次性返回全文（preset 文案 / 任务模式台词 / JSON 形态被抑制）时走这里；
+ * - 内部带分片节流，保证不是"啪"地一下全出来。
+ */
+async function emitFinalContent(res: express.Response, content: string, pacing?: StreamPacing): Promise<void> {
+  const chunks = splitTextIntoChunks(content);
+  let sentenceBuffer = "";
+  for (const chunk of chunks) {
+    await writeDeltaChunks(res, chunk, pacing);
+    const collected = collectSentenceEvents(sentenceBuffer, chunk);
+    sentenceBuffer = collected.buffer;
+    for (const sentence of collected.sentences) {
+      writeStreamLine(res, { type: "sentence", data: { text: sentence } });
+    }
+  }
+  const tailSentence = sentenceBuffer.trim();
+  if (tailSentence && !isPunctuationOnlySentence(tailSentence)) {
+    writeStreamLine(res, { type: "sentence", data: { text: tailSentence } });
+  }
 }
 
 /**
@@ -419,6 +528,8 @@ router.post(
       const playerContent = String(req.body.playerContent || "").trim();
       const plan = (req.body.plan || {}) as Record<string, unknown>;
       const inputMessages = (Array.isArray(req.body.messages) ? req.body.messages : []) as RuntimeMessageInput[];
+      // ★ 流式出字节奏（提示词配置页「模型调整」→ 上下文与速度）。
+      const pacing = await resolveStreamPacing(userId);
 
       let world: any = null;
       let chapter: any = null;
@@ -596,6 +707,11 @@ router.post(
       // - 这样所有正式台词统一经过 speaker 模型，输出风格才不会一半模板一半模型。
       const effectiveMotive = String(plan.motive || "").trim() || presetContent;
       let content = "";
+      // ★ 真流式计数：记录已经推给前端的增量片数。
+      // 大于 0 说明正文是边生成边推的，后面不需要再补发全文。
+      let streamedDeltaCount = 0;
+      // 流式过程中的句子缓冲，用于在流结束后补发最后一句（没有标点结尾的那句）。
+      let streamSentenceBuffer = "";
 
       // 小游戏规则说明回合（on_mini_game_start）直接使用 presetContent 作为最终输出，
       // 跳过 speaker 模型。原因：规则说明包含完整的可选项列表，speaker 有字数限制会丢失关键信息。
@@ -687,6 +803,21 @@ router.post(
             currentRole,
             motive: effectiveMotive,
             eventType,
+            // ★ 真流式：模型增量文本实时转成 delta 事件推给前端，
+            //   不用等整句台词生成完才第一次出字。
+            onDelta: async (delta: string) => {
+              // 首片去掉前导空白/换行，避免气泡开头出现空行。
+              const text = streamedDeltaCount === 0 ? String(delta || "").replace(/^\s+/, "") : String(delta || "");
+              if (!text) return;
+              streamedDeltaCount += 1;
+              await writeDeltaChunks(res, text, pacing);
+              // 句子事件随文本实时产出，语音合成可以和文字生成并行。
+              const collected = collectSentenceEvents(streamSentenceBuffer, text);
+              streamSentenceBuffer = collected.buffer;
+              for (const sentence of collected.sentences) {
+                writeStreamLine(res, { type: "sentence", data: { text: sentence } });
+              }
+            },
           });
         } finally {
           if (heartbeatTimer) {
@@ -695,19 +826,16 @@ router.post(
         }
       }
 
-      const chunks = splitTextIntoChunks(content);
-      let sentenceBuffer = "";
-      for (const chunk of chunks) {
-        writeStreamLine(res, { type: "delta", data: { text: chunk } });
-        const collected = collectSentenceEvents(sentenceBuffer, chunk);
-        sentenceBuffer = collected.buffer;
-        for (const sentence of collected.sentences) {
-          writeStreamLine(res, { type: "sentence", data: { text: sentence } });
+      if (streamedDeltaCount > 0) {
+        // 正文已经在生成过程中实时推给前端了，这里只补最后一句没有标点收尾的话。
+        const tailSentence = streamSentenceBuffer.trim();
+        if (tailSentence && !isPunctuationOnlySentence(tailSentence)) {
+          writeStreamLine(res, { type: "sentence", data: { text: tailSentence } });
         }
-      }
-      const tailSentence = sentenceBuffer.trim();
-      if (tailSentence) {
-        writeStreamLine(res, { type: "sentence", data: { text: tailSentence } });
+      } else {
+        // 没有流式增量（模型返回 JSON 形态被抑制 / preset 文案 / 任务模式台词）：
+        // 按最终正文分片补发，同样带节流，保证出字观感一致。
+        await emitFinalContent(res, content, pacing);
       }
 
       const chapterProgressForEmitter = readChapterProgressState(state);

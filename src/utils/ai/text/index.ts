@@ -37,6 +37,8 @@ interface AIConfig {
   reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high";
   temperature?: number;
   topP?: number;
+  /** 接口超时（毫秒）。0 / 未设置 = 不限制 */
+  timeoutMs?: number;
 }
 
 const LOG_LEVEL = (process.env.LOG_LEVEL || "").trim().toUpperCase();
@@ -238,11 +240,24 @@ function createDebugFetch(label: string, agentName?: string): typeof fetch {
     const startedAt = Date.now();
     const response = await fetch(input as any, init);
     const responseHeaders = headersToObject(response.headers as any);
+    // ★ 流式响应（SSE）绝对不能读 body。
+    //
+    // 原因：await response.clone().text() 会把整个事件流读干净才返回，
+    // 调用方拿到的就是"一次性到齐"的完整内容，流式彻底失效（而且日志里会塞进整个 SSE body）。
+    // 这里只对非流式响应读 body，且仅在需要打 debug 日志时才读。
+    const contentType = String((response.headers as any)?.get?.("content-type") || "").toLowerCase();
+    const isStreamingResponse = contentType.includes("text/event-stream")
+      || contentType.includes("x-ndjson")
+      || contentType.includes("stream");
     let responseBody = "";
-    try {
-      responseBody = await response.clone().text();
-    } catch (err) {
-      responseBody = `[读取响应体失败: ${(err as any)?.message || "unknown"}]`;
+    if (isStreamingResponse) {
+      responseBody = "[流式响应：正文不读取，避免缓冲破坏流式]";
+    } else if (TEXT_DEBUG_HTTP) {
+      try {
+        responseBody = await response.clone().text();
+      } catch (err) {
+        responseBody = `[读取响应体失败: ${(err as any)?.message || "unknown"}]`;
+      }
     }
 
     if (TEXT_DEBUG_HTTP) {
@@ -442,6 +457,12 @@ const buildOptions = async (input: AIInput<any>, config: AIConfig = {}) => {
       ),
       ...(config?.temperature != null && config.temperature !== 0 ? { temperature: config.temperature } : { temperature: 0.3 }),
       ...(config?.topP != null && config.topP !== 0 ? { topP: config.topP } : { topP: 0.5 }),
+      // ★ 接口超时（提示词配置页「模型调整」→ 上下文与速度）。
+      // - 只有用户显式设置秒数（>0）时才注入 abortSignal，否则保持原来的"不限时"行为；
+      // - 流式调用同样生效：超时后 stream 被中断，调用方会拿到 AbortError。
+      ...(config?.timeoutMs && Number(config.timeoutMs) > 0
+        ? { abortSignal: AbortSignal.timeout(Number(config.timeoutMs)) }
+        : {}),
     },
     responseFormat: owned.responseFormat,
   };

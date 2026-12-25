@@ -53,6 +53,8 @@ export interface PlayTipContext {
   userId: number;
   worldName: string;
   chapterTitle: string;
+  /** 故事简介（可选，调用方没传时按"（无）"处理） */
+  intro?: string;
   /** 世界初始全局背景（来自 t_storyWorld.settings.globalBackground） */
   globalBackground: string;
   /** 记忆管理器维护的动态全局背景（state.memorySummary） */
@@ -66,12 +68,98 @@ export interface PlayTipContext {
   playerHandle: string;
   /** ★ 世界知识（调用方预加载注入） */
   worldKnowledge?: string;
+  /**
+   * ★ 模型槽位（可选）。
+   *
+   * 极速模式下由调用方传 "storyFastSpeakerModel"，未绑定时自动回退到编排师槽位。
+   */
+  modelKey?: string;
+  /** ★ 模型槽位回退（可选） */
+  modelFallbackKey?: string;
+  /**
+   * ★ 接口超时秒数（可选）。
+   *
+   * play_tip 专属：极速 / 个性化模式下走「AI 提示参数-上下文与接口速度」里填的那组超时。
+   */
+  timeoutSeconds?: number | null;
 }
 
 export interface PlayTipResult {
   tips: string[];
   source: "ai" | "fallback";
   latencyMs: number;
+}
+
+/**
+ * 流式输出回调。
+ *
+ * onTip：模型每闭合一条提示就立刻回调一次，调用方（如 getPlayTips 路由）
+ *        可以马上把这条提示推给前端，用户不用等 3 条全部生成完。
+ */
+export interface PlayTipStreamOptions {
+  onTip?: (tip: string, index: number) => void | Promise<void>;
+}
+
+/**
+ * 从"可能还没写完"的 JSON 文本里提取已经闭合的提示条目。
+ *
+ * 用途：
+ * - 模型输出形如 {"tips":["第一条","第二条","第三条"]}；
+ * - 流式过程中文本是残缺的，这里扫描出已经闭合的字符串字面量，
+ *   就能在模型还在写第二条时先把第一条推给前端。
+ *
+ * @param raw 目前已经收到的模型原始文本
+ * @returns 已经闭合的提示列表（按出现顺序）
+ */
+function extractCompleteTips(raw: string): string[] {
+  const text = String(raw || "");
+  if (!text) return [];
+  const tipsKeyIndex = text.indexOf("\"tips\"");
+  const arrayStart = text.indexOf("[", tipsKeyIndex >= 0 ? tipsKeyIndex : 0);
+  if (arrayStart < 0) return [];
+  const tips: string[] = [];
+  let inString = false;
+  let escaped = false;
+  let current = "";
+  for (let i = arrayStart + 1; i < text.length; i += 1) {
+    const ch = text[i];
+    if (!inString) {
+      if (ch === "\"") {
+        inString = true;
+        escaped = false;
+        current = "";
+      } else if (ch === "]") {
+        // 数组已经闭合，后面的内容不再关心。
+        break;
+      }
+      continue;
+    }
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      current += ch;
+      continue;
+    }
+    if (ch === "\"") {
+      inString = false;
+      const value = current
+        .replace(/\\n/g, "\n")
+        .replace(/\\r/g, "\r")
+        .replace(/\\t/g, "\t")
+        .replace(/\\"/g, "\"")
+        .replace(/\\\\/g, "\\")
+        .trim();
+      if (value) tips.push(value);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  return tips;
 }
 
 function buildFallbackTips(ctx: PlayTipContext): string[] {
@@ -84,7 +172,10 @@ function buildFallbackTips(ctx: PlayTipContext): string[] {
   ];
 }
 
-export async function generatePlayerTips(ctx: PlayTipContext): Promise<PlayTipResult> {
+export async function generatePlayerTips(
+  ctx: PlayTipContext,
+  options?: PlayTipStreamOptions,
+): Promise<PlayTipResult> {
   const systemPrompt = await loadTaskPrompt("play-tip-agent", FALLBACK_SYSTEM);
 
   const userPrompt = `世界名：${ctx.worldName || "未命名世界"}
@@ -129,8 +220,19 @@ ${ctx.worldKnowledge ? `\n\n【世界知识】\n${ctx.worldKnowledge}` : ""}`;
 
   const startedAt = Date.now();
   try {
-    const modelConfig = await u.getPromptAi("storyOrchestratorModel", ctx.userId);
-    const result = await u.ai.text.invoke({
+    // ★ 模型槽位：极速模式优先走「快速角色发言」槽位（未绑定则回退编排师槽位）。
+    const primaryKey = ctx.modelKey || "storyOrchestratorModel";
+    const fallbackKey = ctx.modelFallbackKey || "storyOrchestratorModel";
+    const primaryConfig = await u.getPromptAi(primaryKey, ctx.userId) as any;
+    const modelConfig = primaryConfig?.manufacturer
+      ? primaryConfig
+      : await u.getPromptAi(fallbackKey, ctx.userId);
+    // ★ 接口超时：play_tip 专属超时优先（极速 / 个性化模式下生效），否则沿用公共超时。
+    const timeoutSeconds = Number(ctx.timeoutSeconds ?? 0);
+    if (timeoutSeconds > 0) {
+      (modelConfig as any).timeoutMs = Math.round(timeoutSeconds * 1000);
+    }
+    const invokeInput = {
       plainTextOutput: true,
       usageType: "玩家提示器",
       usageRemark: "PlayTipAgent",
@@ -138,9 +240,37 @@ ${ctx.worldKnowledge ? `\n\n【世界知识】\n${ctx.worldKnowledge}` : ""}`;
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt },
       ],
-    }, modelConfig as any) as any;
-
-    const rawText = String(result?.text || "").trim();
+    };
+    // ★ 真流式：模型边生成边把增量文本吐出来，已闭合的提示立刻回调给调用方。
+    let streamedText = "";
+    let emittedTipCount = 0;
+    const emitPartialTips = async (partial: string) => {
+      const complete = extractCompleteTips(partial);
+      while (emittedTipCount < complete.length) {
+        const tip = complete[emittedTipCount];
+        emittedTipCount += 1;
+        await Promise.resolve(options?.onTip?.(tip, emittedTipCount - 1));
+      }
+    };
+    try {
+      const streamResult = await u.ai.text.stream(invokeInput as any, modelConfig as any);
+      for await (const part of (streamResult as any)?.fullStream || []) {
+        if (String((part as any)?.type || "") !== "text-delta") continue;
+        const piece = String((part as any)?.text || "");
+        if (!piece) continue;
+        streamedText += piece;
+        await emitPartialTips(streamedText);
+      }
+    } catch (streamErr) {
+      // 流式不可用时退回非流式，保证前端永远拿得到提示。
+      console.warn("[PlayTipAgent] 流式调用失败，回退非流式：", streamErr);
+      streamedText = "";
+    }
+    let rawText = streamedText.trim();
+    if (!rawText) {
+      const result = await u.ai.text.invoke(invokeInput as any, modelConfig as any) as any;
+      rawText = String(result?.text || "").trim();
+    }
     const latencyMs = Date.now() - startedAt;
 
     console.log("[story:play_tip:runtime] response", JSON.stringify({

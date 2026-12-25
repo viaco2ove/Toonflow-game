@@ -1,6 +1,6 @@
 import { db } from "./db";
 import { getCurrentUserId } from "@/lib/requestContext";
-import { parseStoryRuntimeSettingsBlob } from "@/lib/storyRuntimeSettings";
+import { parseStoryRuntimeSettingsBlob, resolvePublicContextSpeed } from "@/lib/storyRuntimeSettings";
 interface AiConfig {
   model?: string;
   apiKey: string;
@@ -10,6 +10,8 @@ interface AiConfig {
   reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high";
   temperature?: number;
   topP?: number;
+  /** 文本模型接口超时（毫秒）。0 / 未设置 = 不限制 */
+  timeoutMs?: number;
 }
 
 const STRICT_MODEL_KEYS = new Set([
@@ -54,19 +56,35 @@ export default async function getPromptAi(key: string, userId?: number): Promise
 
   const appendStoryRuntimeConfig = (input: any): AiConfig | {} => {
     if (!input || typeof input !== "object") return {};
+    // ★ AI 提示参数覆盖（提示词配置页「模型调整」标签页）。
+    // - null 表示跟随模型配置 / 程序代码默认值，所以这里只覆盖"用户显式设置过"的项。
+    const aiOverrides: Partial<AiConfig> = {
+      ...(runtimeSettings.aiTemperature != null ? { temperature: runtimeSettings.aiTemperature } : {}),
+      ...(runtimeSettings.aiTopP != null ? { topP: runtimeSettings.aiTopP } : {}),
+      ...(runtimeSettings.aiReasoningEffort ? { reasoningEffort: runtimeSettings.aiReasoningEffort } : {}),
+    };
+    const base: AiConfig = { ...(input as AiConfig), ...aiOverrides };
+    // ★ 接口超时（提示词配置页「模型调整」→ 公共上下文与接口速度）。
+    // - 只有勾选了「使用公共配置」才走公共的超时，否则不注入超时；
+    // - 值为 0 或未设置时不加超时，保持原来的"无限等待"行为。
+    // 说明：play_tip 专属的超时由 PlayTipAgent 自己覆盖（见 resolveAiContextSpeed）。
+    const timeoutSeconds = Number(resolvePublicContextSpeed(runtimeSettings).timeoutSeconds ?? 0);
+    if (timeoutSeconds > 0) {
+      (base as AiConfig).timeoutMs = Math.round(timeoutSeconds * 1000);
+    }
     if (key === "storyOrchestratorModel") {
       return {
-        ...(input as AiConfig),
+        ...base,
         payloadMode: runtimeSettings.storyOrchestratorPayloadMode,
       };
     }
     if (key === "storyMemoryModel") {
       return {
-        ...(input as AiConfig),
+        ...base,
         payloadMode: runtimeSettings.storyMemoryPayloadMode,
       };
     }
-    return input as AiConfig;
+    return base;
   };
 
   if (strictMode || selectedConfigId > 0) {

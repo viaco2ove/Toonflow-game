@@ -1,4 +1,5 @@
 import {
+  ChapterProgressState,
   ChapterRuntimePhase,
   ChapterRuntimeOutline,
   ConditionContext,
@@ -617,6 +618,11 @@ function ensureFreeChapterDynamicEventState(
       ? extraPatch.eventSummary
       : (eventStatus === "waiting_input" ? "自由剧情已开启，等待用户输入下一步行动" : ""),
   ).trim();
+  // ★ 自由运行时事件没有 phaseId，如果 summary 也是空的，
+  //   会被 normalizeRuntimeDynamicEventList 当成"完全没有信息的空事件"过滤掉，
+  //   结果就是事件刚建好就消失、运行态判不出已进入自由模式。
+  //   这里给一个兜底摘要，保证事件始终能被读到。
+  const resolvedEventSummary = eventSummary || "自由剧情进行中";
   // 关键：切换到新事件时，先把旧事件标记为 completed
   if (normalizedEventIndex > current.eventIndex && current.eventIndex > 0) {
     const dynamicEvents = normalizeRuntimeDynamicEventList(state.dynamicEvents);
@@ -649,7 +655,12 @@ function ensureFreeChapterDynamicEventState(
     eventIndex: normalizedEventIndex,
     phaseId: "",
     kind: "scene",
-    summary: eventSummary,
+    // ★ 显式标注 free_runtime：
+    //   phaseId 为空时归一化逻辑本应推断成 free_runtime，但这里 phaseId 已经是空串，
+    //   事件又是在切换过程中写入的，一旦漏标就会被当成 chapter_content，
+    //   导致运行态判不出"已进入自由模式"（isFreeRuntimeFlowState 依赖这个字段）。
+    flowType: "free_runtime",
+    summary: resolvedEventSummary,
     runtimeFacts: [],
     summarySource: "system",
     memorySummary: "",
@@ -907,8 +918,11 @@ function buildRuntimeDynamicEvents(
 ): RuntimeDynamicEventState[] {
   const completedEvents = normalizeCompletedEvents(Array.isArray(current.completedEvents) ? current.completedEvents : []);
   const phaseEvents: RuntimeDynamicEventState[] = (Array.isArray(outline.phases) ? outline.phases : []).map((phase, index) => {
+    // ★ 匹配已有事件时必须按 phaseId 对齐，不能用 eventIndex 兜底：
+    //   自由运行时事件（phaseId 为空、flowType=free_runtime）也会占着某个 eventIndex，
+    //   用 eventIndex 兜底会把它错配成静态 phase 的历史数据，
+    //   导致静态事件丢失事实、自由事件消失（面板事件数对不上）。
     const existing = existingDynamicEvents.find((item) => item.phaseId === String(phase.id || "").trim())
-      || existingDynamicEvents.find((item) => item.eventIndex === index + 1)
       || null;
     const summarySource: RuntimeDynamicEventState["summarySource"] = existing?.summarySource === "ai"
       ? "ai"
@@ -982,8 +996,26 @@ function buildRuntimeDynamicEvents(
     };
   });
   const staticEventLimit = phaseEvents.length;
+  // ★ 超出静态 phase 数量的事件属于"额外事件"（自由运行时动态事件 / ending 卡片）。
+  //
+  //   这里要区分两种"额外事件"：
+  //   1. 真正的自由运行时动态事件：phaseId 为空 且 flowType=free_runtime → 保留；
+  //   2. 上一章残留：静态 phase 事件本来必然带 phaseId，被清空后只剩 flowType=chapter_content
+  //      → 属于上一章的残骸，直接丢弃（否则本章面板事件数对不上）。
+  //
+  //   ★ 但"当前正在推进的那个事件"必须无条件保留：
+  //   切到自由运行时事件时，事件索引是新建的，而 chapterProgress 已经指向它，
+  //   如果这里按规则把它当残留丢掉，运行态就判不出"已进入自由模式"。
+  const currentEventIndex = Number(current.eventIndex || 0);
   const extraEvents: RuntimeDynamicEventState[] = existingDynamicEvents
     .filter((item) => Number(item?.eventIndex || 0) > staticEventLimit)
+    .filter((item) => {
+      if (Number(item?.eventIndex || 0) === currentEventIndex) return true;
+      const phaseId = String(item?.phaseId || "").trim();
+      if (phaseId) return false;
+      const flowType = String(item?.flowType || "").trim();
+      return flowType !== "chapter_content";
+    })
     .map((item) => normalizeRuntimeDynamicEventState({
       ...item,
       phaseId: "",
@@ -1139,6 +1171,12 @@ export function initializeChapterProgressForState(chapter: any, state: JsonRecor
   if (isChapterSwitched) {
     // 章节切换：重置completedEvents和phase相关状态，但保留其他状态
     const freshCompletedEvents: string[] = [];
+    // ★ 切章时必须清掉上一章残留的动态事件：
+    //   上一章的事件会占着 eventIndex 槽位（例如上一章 5 个 phase、本章 4 个），
+    //   本章后续创建自由运行时事件时按 eventIndex 匹配，就会写进上一章的残留槽位，
+    //   导致新事件凭空消失、面板事件数对不上。
+    //   这里只清事件列表，不动记忆、角色卡等其他状态。
+    setRuntimeDynamicEventList(state, []);
     if (isFreeChapterRuntimeMode(chapter)) {
       if (!outline.phases.length) {
         ensureFreeChapterDynamicEventState(chapter, state, 1, {
@@ -1293,7 +1331,14 @@ export function syncChapterProgressWithRuntime(chapter: any, state: JsonRecord):
       );
       return;
     }
-    if (current.eventIndex > outline.phases.length) {
+    // ★ 进入自由运行时事件的唯一合法条件：静态 phase 全部完成。
+    //   旧实现用的是"事件索引超过静态 phase 数量"，这是**索引**口径而不是**完成度**口径，
+    //   会把"事件索引越界但静态链还没走完"的状态误判成自由模式（提前进入自由模式），
+    //   结果是事件链停在半路、后续不再推进。
+    if (areAllFreeChapterStaticPhasesCompleted(
+      outline,
+      normalizeCompletedEvents(Array.isArray(current.completedEvents) ? current.completedEvents : []),
+    )) {
       if (isCurrentEventEffectivelyDone) {
         upsertRuntimeEventDigestState(state, {
           eventIndex: current.eventIndex,
@@ -1402,6 +1447,13 @@ export function syncChapterProgressWithRuntime(chapter: any, state: JsonRecord):
 
 /**
  * 用户节点提交输入后，标记当前用户节点和必要的 phase 完成，并推进到下一个事件。
+ *
+ * ★ stage 型章节（phase.stages 里带 kind="user" 的阶段，而 outline.userNodes 为空）：
+ *   这类章节没有独立的 userNode 实体，用户发言本身就是"完成当前 user stage"的信号。
+ *   旧实现只认 userNodes，找不到就整段 return —— 导致 user stage 永远推不动，
+ *   事件卡在同一处反复重演（用户看到的"事件不推进"）。
+ *   现在按 stage 维度推进：user stage 完成 → 推进到下一个 stage；
+ *   已是最后一个 stage → 完成整个 phase 并推进到下一个 phase。
  */
 export function markCurrentUserNodeCompleted(chapter: any, state: JsonRecord, messageId?: number | null): void {
   const outline = readRuntimeOutline(chapter);
@@ -1409,7 +1461,10 @@ export function markCurrentUserNodeCompleted(chapter: any, state: JsonRecord, me
   const currentNode = current.userNodeId
     ? outline.userNodes.find((item) => item.id === current.userNodeId) || null
     : findNextPendingUserNode(outline, current.completedEvents);
-  if (!currentNode) return;
+  if (!currentNode) {
+    advanceUserStageCompletion(chapter, state, outline, current, messageId);
+    return;
+  }
   let completedEvents = normalizeCompletedEvents(Array.isArray(current.completedEvents) ? [...current.completedEvents] : []);
   const marker = getUserNodeMarker(currentNode.id);
   if (!completedEvents.includes(marker)) {
@@ -1467,6 +1522,112 @@ export function markCurrentUserNodeCompleted(chapter: any, state: JsonRecord, me
       lastEvaluatedMessageId: Number.isFinite(Number(messageId)) ? Number(messageId) : current.lastEvaluatedMessageId,
     },
   );
+}
+
+/**
+ * stage 型章节的用户发言推进（没有独立 userNode 实体时的兜底路径）。
+ *
+ * 处理两种情况：
+ * 1. 当前 stage 是 user kind → 用户发言即完成该 stage，推进到下一个 stage；
+ * 2. 当前 stage 已经是最后一个 stage（说明是 phase 末尾的 user 阶段）
+ *    → 完成整个 phase，推进到下一个 phase（没有下一个 phase 时进入自由运行时事件）。
+ *
+ * @param chapter 当前章节
+ * @param state 会话运行态
+ * @param outline 章节大纲
+ * @param current 当前章节进度
+ * @param messageId 本轮用户消息 ID
+ */
+function advanceUserStageCompletion(
+  chapter: any,
+  state: JsonRecord,
+  outline: ChapterRuntimeOutline,
+  current: ChapterProgressState,
+  messageId?: number | null,
+): void {
+  const currentPhase = outline.phases.find((item) => item.id === current.phaseId) || null;
+  if (!currentPhase) return;
+  const stages = Array.isArray(currentPhase.stages) ? currentPhase.stages : [];
+  const stageIndex = current.stageIndex || 0;
+  const currentStage = stages[stageIndex] || null;
+  // 只有当前确实是 user 类型的阶段才由"用户发言"来推进；
+  // 否则保持原样（不猜），避免把 scene 阶段误判成已完成。
+  if (!currentStage || currentStage.kind !== "user") return;
+
+  const nextStage = stages[stageIndex + 1] || null;
+  if (nextStage) {
+    // 还有下一个 stage：只推进 stage，不结束 phase。
+    setChapterProgressState(state, {
+      stageIndex: stageIndex + 1,
+      eventSummary: nextStage.targetSummary || nextStage.label,
+      userNodeId: nextStage.userNodeId || "",
+      userNodeStatus: nextStage.kind === "user" ? "waiting_input" : "idle",
+      eventStatus: nextStage.kind === "user" ? "waiting_input" : "active",
+      userSpeakCount: 0,
+    });
+    console.log("[stage:advance] user stage 完成，推进到下一个 stage", JSON.stringify({
+      phaseId: currentPhase.id,
+      fromStage: stageIndex,
+      toStage: stageIndex + 1,
+      stageLabel: nextStage.label,
+      stageKind: nextStage.kind,
+    }));
+    syncChapterProgressWithRuntime(chapter, state);
+    return;
+  }
+
+  // 已经是最后一个 stage：完成整个 phase，推进到下一个 phase。
+  const completedEvents = markPhaseCompleted(
+    normalizeCompletedEvents(Array.isArray(current.completedEvents) ? [...current.completedEvents] : []),
+    current.phaseId,
+  );
+  const currentPhaseIndex = outline.phases.findIndex((item) => item.id === current.phaseId);
+  const advancedPhase = currentPhaseIndex >= 0
+    ? resolveNextPhaseFromGraph(outline, current.phaseId, completedEvents, currentPhaseIndex).phase
+    : null;
+  const advancedPhaseIndex = advancedPhase
+    ? outline.phases.findIndex((item) => item.id === advancedPhase.id)
+    : -1;
+  const lastEvaluatedMessageId = Number.isFinite(Number(messageId)) ? Number(messageId) : current.lastEvaluatedMessageId;
+
+  if (!advancedPhase) {
+    // 没有下一个 phase：静态事件链到此耗尽 → 进入自由运行时事件。
+    ensureFreeChapterDynamicEventState(chapter, state, Math.max(outline.phases.length + 1, current.eventIndex + 1), {
+      completedEvents,
+      lastEvaluatedMessageId,
+    });
+    console.log("[stage:advance] 静态事件链耗尽，进入自由运行时事件", JSON.stringify({
+      chapterId: Number(chapter?.id || 0),
+      eventIndex: Math.max(outline.phases.length + 1, current.eventIndex + 1),
+    }));
+    return;
+  }
+
+  const nextPhaseFirstStage = advancedPhase.stages.length > 0 ? advancedPhase.stages[0] : null;
+  const enteredUserPhase = nextPhaseFirstStage
+    ? nextPhaseFirstStage.kind === "user"
+    : advancedPhase.kind === "user";
+  updatePhaseState(
+    outline,
+    state,
+    advancedPhase,
+    advancedPhaseIndex,
+    nextPhaseFirstStage?.userNodeId || advancedPhase.userNodeId || null,
+    -1,
+    enteredUserPhase ? "waiting_input" : "idle",
+    {
+      completedEvents,
+      stageIndex: 0,
+      eventSummary: nextPhaseFirstStage?.targetSummary || advancedPhase.targetSummary,
+      eventStatus: enteredUserPhase ? "waiting_input" : "active",
+      lastEvaluatedMessageId,
+    },
+  );
+  console.log("[stage:advance] user stage 完成，推进到下一个 phase", JSON.stringify({
+    fromPhaseId: current.phaseId,
+    toPhaseId: advancedPhase.id,
+    enteredUserPhase,
+  }));
 }
 
 /**

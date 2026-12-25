@@ -56,6 +56,7 @@ import {
 import {
   resolveSpeakerModeDecision,
 } from "@/modules/game-runtime/engines/SpeakerRouteEngine";
+import { getStoryRuntimeSettings, resolvePublicContextSpeed } from "@/lib/storyRuntimeSettings";
 import { DebugLogUtil } from "@/utils/debugLogUtil";
 import { summarizeRoleList } from "@/utils/logSummary";
 
@@ -4062,6 +4063,8 @@ function buildOrchestratorPromptPayload(input: {
   playerMessage?: string;
   /** 世界书条目（自由模式由 runNarrativePlan 预加载，阶段2 注入引擎消费） */
   worldBookEntries?: WorldBookEntry[];
+  /** 世界书注入预算（提示词配置页「公共上下文与接口速度」）；未传则按紧凑/完整档默认 */
+  worldBookBudget?: number;
 }): OrchestratorPromptPayload {
   const shouldSuppressCompletedGuide = shouldSuppressCompletedFreeChapterGuidePrompt({
     chapter: input.chapter,
@@ -4214,7 +4217,7 @@ function buildOrchestratorPromptPayload(input: {
       payload.latestPlayerMessage || "",
       ...(payload.recentDialogue || []).map((turn) => String(turn?.content || "")),
     ].join("\n");
-    const tokenBudget = input.compactMode ? 800 : 2000;
+    const tokenBudget = Number(input.worldBookBudget ?? (input.compactMode ? 800 : 2000));
     const stickyMap = getWorldBookStickyMap(asRecord(asRecord(input.state).vars));
     const { entries: matched, stickyMap: nextSticky } = selectWorldBookForInjection(
       input.worldBookEntries, scanText, tokenBudget, "narrative_orchestrator", stickyMap,
@@ -4521,6 +4524,17 @@ export async function runStorySpeakerContent(input: {
   eventType?: string;
   /** ★ 阶段2:本轮匹配的世界书条目（由调用方 runNarrativeOrchestrator 预加载传入） */
   worldBookEntries?: WorldBookEntry[];
+  /**
+   * ★ 真流式增量回调（可选）。
+   *
+   * 传入后角色发言阶段改走 streamText，模型每吐一段增量就回调一次，
+   * 调用方（如 streamlines 路由）可以立刻把文本推给前端，实现真正的逐字出字。
+   *
+   * - 不传：保持原来的非流式 invoke，行为完全不变（其它调用方零影响）。
+   * - 模型返回的是 JSON 形态（{"content":"..."}）时会自动抑制增量回调，
+   *   避免前端看到花括号；此时调用方应在拿到最终 content 后自行补发全文。
+   */
+  onDelta?: (delta: string) => void | Promise<void>;
 }): Promise<string> {
   // 角色发言链和编排链一样，保留 build/invoke/total 三段耗时，方便直接对照慢点到底出在哪。
   const totalStartedAt = Date.now();
@@ -4548,22 +4562,48 @@ export async function runStorySpeakerContent(input: {
   if (!isRoleAllowedInPhase(input.currentRole, currentPhase)) {
     throw createRuntimeModelError("speaker", "当前阶段不允许该角色发言");
   }
-  const speakerMode = resolveSpeakerModeDecision({
+  const routedSpeakerMode = resolveSpeakerModeDecision({
     role: input.currentRole,
     motive: input.motive,
     latestUserMessage: normalizeScalarText(input.playerMessage),
   });
+  // ★ 运行时配置（提示词配置页「模型调整」标签页）。
+  // - 角色发言器的上下文裁剪只跟「公共上下文与接口速度」有关（勾选「使用公共配置」才生效）；
+  // - 「AI 提示参数-上下文与接口速度」那组参数只作用于玩家行动提示器 (play_tip)，不碰角色发言器。
+  const runtimeSettings = await getStoryRuntimeSettings(input.userId);
+  const resolvedParams = resolvePublicContextSpeed(runtimeSettings);
+  const speakerMode = routedSpeakerMode;
+  const speakerMaxRetries = Math.max(0, Number(runtimeSettings.aiMaxRetries ?? 0));
   console.log("[speaker:route] mode", {
     role: normalizeScalarText(input.currentRole.name),
     roleType: sanitizeRoleType(input.currentRole.roleType),
     mode: speakerMode.mode,
     reason: speakerMode.reason,
+    speakerMaxRetries,
   });
   const prompts = await loadStoryPrompts();
   const useFastSpeakerPrompt = speakerMode.mode === "fast";
   const speakerModelKey = useFastSpeakerPrompt ? "storyFastSpeakerModel" : "storySpeakerModel";
   const promptAiConfig = await resolveTextStageModel(input.userId, speakerModelKey, useFastSpeakerPrompt ? "storySpeakerModel" : undefined);
   const compactMode = shouldUseCompactOrchestratorPayload(promptAiConfig);
+  // ★ 上下文参数（提示词配置页「模型调整」标签页 → 公共上下文与接口速度）。
+  // - 只有勾选了「使用公共配置」才使用公共那组值；没设置时沿用程序代码里的默认值
+  //   （紧凑档 3 条 / 240 字 / 3 个角色，紧凑档世界书 800；完整档 5 条 / 520 字 / 4 个角色 / 2000 字；
+  //     路由器判为快档的 NPC 走快档默认 2 条 / 180 字 / 不带其他角色）。
+  // - 没勾选「使用公共配置」时公共值一律当作没填（null），完全使用程序原始默认值，
+  //   确保各 Agent 行为与改动前一致。
+  const ctxSpeakerTurns = Number(
+    resolvedParams.ctxSpeakerTurns ?? (useFastSpeakerPrompt ? 2 : compactMode ? 3 : 5),
+  );
+  const ctxSpeakerChars = Number(
+    resolvedParams.ctxSpeakerChars ?? (useFastSpeakerPrompt ? 180 : compactMode ? 240 : 520),
+  );
+  const ctxOtherRoleCount = Number(
+    resolvedParams.ctxOtherRoleCount ?? (useFastSpeakerPrompt ? 0 : compactMode ? 3 : 4),
+  );
+  const ctxWorldBookBudget = Number(
+    resolvedParams.ctxWorldBookBudget ?? (compactMode ? 800 : 2000),
+  );
   const currentChapter = {
     title: normalizeScalarText(input.chapter?.title),
     directive: chapterDirectiveText(input.chapter),
@@ -4689,17 +4729,11 @@ export async function runStorySpeakerContent(input: {
     motive: shortText(input.motive, speakerMotiveLimit),
     storyState: useFastSpeakerPrompt ? "" : shortText(summarizeStoryState(input.state), speakerStoryStateLimit),
     latestPlayerMessage: normalizeScalarText(input.playerMessage),
-    recentDialogue: useFastSpeakerPrompt
-      ? recentDialogueItems(input.recentMessages, 2, 180)
-      : compactMode
-        ? recentDialogueItems(input.recentMessages, 3, 240)
-        : recentDialogueItems(input.recentMessages, 5, 520),
-    otherRoles: useFastSpeakerPrompt
-      ? []
-      : roles
-        .filter((item) => item.name !== input.currentRole.name)
-        .map((item) => `${item.name}(${sanitizeRoleType(item.roleType)})`)
-        .slice(0, compactMode ? 3 : 4),
+    recentDialogue: recentDialogueItems(input.recentMessages, ctxSpeakerTurns, ctxSpeakerChars),
+    otherRoles: roles
+      .filter((item) => item.name !== input.currentRole.name)
+      .map((item) => `${item.name}(${sanitizeRoleType(item.roleType)})`)
+      .slice(0, ctxOtherRoleCount),
     // 角色动态参数卡列表：5种类型全部发送（player/narrator/npc/system/general），不拆分
     npcCards: [
       ...(roleCardSnapshots.playerCard ? [roleCardSnapshots.playerCard] : []),
@@ -4727,7 +4761,7 @@ export async function runStorySpeakerContent(input: {
         normalizeScalarText(input.playerMessage),
         ...input.recentMessages.map((m) => normalizeScalarText((m as any)?.content)),
       ].join("\n");
-      const budget = compactMode ? 800 : 2000;
+      const budget = ctxWorldBookBudget;
       const stickyMap = getWorldBookStickyMap(asRecord(asRecord(input.state).vars));
       const { entries: matched, stickyMap: nextSticky } = selectWorldBookForInjection(
         input.worldBookEntries, scanText, budget, "story_speaker", stickyMap,
@@ -4805,47 +4839,92 @@ export async function runStorySpeakerContent(input: {
 
   try {
     const invokeStartedAt = Date.now();
-    const result = await u.ai.text.invoke(
-      {
-        plainTextOutput: true,
-        usageType: "角色发言",
-        usageRemark: `${normalizeScalarText(input.world?.name)} / ${normalizeScalarText(input.chapter?.title)} / ${normalizeScalarText(input.currentRole.name)} / ${speakerMode.mode}`,
-        usageMeta: {
-          stage: speakerModelKey,
-          worldId: Number(input.world?.id || 0),
-          chapterId: Number(input.chapter?.id || 0),
-          role: normalizeScalarText(input.currentRole.name),
-          speakerMode: speakerMode.mode,
-          speakerRouteReason: speakerMode.reason,
-        },
-        messages: [
-          {
-            role: "system",
-            content: systemPrompt,
-          },
-          {
-            role: "user",
-            content: userPrompt,
-          },
-        ],
-        maxRetries: 0,
+    // 角色发言的模型调用参数（流式/非流式共用同一份，保证 prompt 完全一致）。
+    const speakerInvokeInput = {
+      plainTextOutput: true,
+      usageType: "角色发言",
+      usageRemark: `${normalizeScalarText(input.world?.name)} / ${normalizeScalarText(input.chapter?.title)} / ${normalizeScalarText(input.currentRole.name)} / ${speakerMode.mode}`,
+      usageMeta: {
+        stage: speakerModelKey,
+        worldId: Number(input.world?.id || 0),
+        chapterId: Number(input.chapter?.id || 0),
+        role: normalizeScalarText(input.currentRole.name),
+        speakerMode: speakerMode.mode,
+        speakerRouteReason: speakerMode.reason,
       },
-      promptAiConfig as any,
-    );
-    invokeMs = Date.now() - invokeStartedAt;
-    rawResponse = unwrapModelText((result as any)?.text || "");
-    tokenUsage = {
-      inputTokens: Number((result as any)?.usage?.inputTokens || 0),
-      outputTokens: Number((result as any)?.usage?.outputTokens || 0),
-      reasoningTokens: Number((result as any)?.usage?.outputTokenDetails?.reasoningTokens || (result as any)?.usage?.reasoningTokens || 0),
+      messages: [
+        {
+          role: "system",
+          content: systemPrompt,
+        },
+        {
+          role: "user",
+          content: userPrompt,
+        },
+      ],
+      maxRetries: speakerMaxRetries,
     };
-    const rawText = rawResponse;
-    const objectLike = parseJsonSafe<Record<string, unknown>>(rawText, {});
-    const fieldMap = parseFieldMap(rawText);
+    let rawText = "";
+    if (input.onDelta) {
+      // ★ 真流式：模型边生成边把增量文本抛给调用方。
+      // 这里 await 回调是为了给上游一个背压窗口（路由侧通常用它做分片节流）。
+      const streamResult = await u.ai.text.stream(speakerInvokeInput as any, promptAiConfig as any);
+      let streamShapeDecided = false;
+      let suppressStream = false;
+      for await (const part of (streamResult as any)?.fullStream || []) {
+        if (String((part as any)?.type || "") !== "text-delta") continue;
+        const piece = String((part as any)?.text || "");
+        if (!piece) continue;
+        rawText += piece;
+        // 模型偶尔把台词包成 JSON（{"content":"..."}），这种形态不能边流边显示，
+        // 否则前端会先看到一堆花括号。识别到 JSON 开头就整体抑制增量，退回"生成完一次性给"。
+        if (!streamShapeDecided) {
+          const head = rawText.trimStart();
+          if (head) {
+            streamShapeDecided = true;
+            suppressStream = head.startsWith("{") || head.startsWith("[");
+          }
+        }
+        if (suppressStream) continue;
+        await Promise.resolve(input.onDelta(piece));
+      }
+      // 某些模型/网关不吐 text-delta，退回非流式调用保证不丢内容。
+      if (!rawText.trim()) {
+        rawText = "";
+        const fallbackResult = await u.ai.text.invoke(speakerInvokeInput as any, promptAiConfig as any);
+        rawText = unwrapModelText((fallbackResult as any)?.text || "");
+        tokenUsage = {
+          inputTokens: Number((fallbackResult as any)?.usage?.inputTokens || 0),
+          outputTokens: Number((fallbackResult as any)?.usage?.outputTokens || 0),
+          reasoningTokens: Number((fallbackResult as any)?.usage?.outputTokenDetails?.reasoningTokens || (fallbackResult as any)?.usage?.reasoningTokens || 0),
+        };
+      } else {
+        // 流式分支的 token 用量由 ai.text.stream 内部异步落库，这里只尽力取一次用于统计日志。
+        const streamUsage = await Promise.resolve((streamResult as any)?.usage).catch(() => null);
+        rawText = unwrapModelText(rawText);
+        tokenUsage = {
+          inputTokens: Number((streamUsage as any)?.inputTokens || 0),
+          outputTokens: Number((streamUsage as any)?.outputTokens || 0),
+          reasoningTokens: Number((streamUsage as any)?.outputTokenDetails?.reasoningTokens || (streamUsage as any)?.reasoningTokens || 0),
+        };
+      }
+    } else {
+      const result = await u.ai.text.invoke(speakerInvokeInput as any, promptAiConfig as any);
+      rawText = unwrapModelText((result as any)?.text || "");
+      tokenUsage = {
+        inputTokens: Number((result as any)?.usage?.inputTokens || 0),
+        outputTokens: Number((result as any)?.usage?.outputTokens || 0),
+        reasoningTokens: Number((result as any)?.usage?.outputTokenDetails?.reasoningTokens || (result as any)?.usage?.reasoningTokens || 0),
+      };
+    }
+    invokeMs = Date.now() - invokeStartedAt;
+    rawResponse = rawText;
+    const objectLike = parseJsonSafe<Record<string, unknown>>(rawResponse, {});
+    const fieldMap = parseFieldMap(rawResponse);
     const candidateContent = String(
       (objectLike && Object.keys(objectLike).length ? objectLike.content : undefined)
       || getPlainField(fieldMap, "content")
-      || rawText,
+      || rawResponse,
     );
     // 任务推荐、多行选项等结构化正文不能继续沿用 140/220 的统一硬裁剪，
     // 否则模型明明返回完整列表，最终落到 streamlines 时却只剩下半截。
@@ -5074,6 +5153,12 @@ async function doRunNarrativePlan(input: OrchestratorInput): Promise<NarrativePl
 
   // 这里开始只保留“流程控制”：
   // payload 的具体拼装细节已经全部挪到 buildOrchestratorPromptPayload 里。
+  // ★ 世界书注入预算（提示词配置页「模型调整」→ 上下文与接口速度）。
+  //   未生效（参数模式「不设置」且没勾「使用公共配置」/ 或该项没填）时，沿用程序默认值（紧凑档 800 / 完整档 2000），与改动前完全一致。
+  const orchestratorRuntimeSettings = await getStoryRuntimeSettings(input.userId);
+  const orchestratorWorldBookBudget = Number(
+    resolvePublicContextSpeed(orchestratorRuntimeSettings).ctxWorldBookBudget ?? (compactMode ? 800 : 2000),
+  );
   const payload = buildOrchestratorPromptPayload({
     world: input.world,
     state: input.state,
@@ -5088,6 +5173,7 @@ async function doRunNarrativePlan(input: OrchestratorInput): Promise<NarrativePl
     traceMeta: input.traceMeta,
     playerMessage: input.playerMessage,
     worldBookEntries: input.worldBookEntries,
+    worldBookBudget: orchestratorWorldBookBudget,
   });
   const hasPlayerInput = payload.latestPlayerMessage.length > 0;
   const isSkip = payload.latestPlayerMessage === ".";
@@ -5380,6 +5466,12 @@ export async function runStoryMemoryManager(input: {
   const prompts = await loadStoryPrompts();
   const promptAiConfig = await resolveTextStageModel(input.userId, "storyMemoryModel");
   const compactMode = shouldUseCompactMemoryPayload(promptAiConfig);
+  // ★ 世界书注入预算（提示词配置页「模型调整」→ 上下文与接口速度）。
+  // 未生效（参数模式「不设置」且没勾「使用公共配置」/ 或该项没填）时，一律沿用程序默认值（紧凑档 800 / 完整档 2000），与改动前完全一致。
+  const memoryRuntimeSettings = await getStoryRuntimeSettings(input.userId);
+  const memoryWorldBookBudget = Number(
+    resolvePublicContextSpeed(memoryRuntimeSettings).ctxWorldBookBudget ?? (compactMode ? 800 : 2000),
+  );
   const memoryRuntime = resolveNarrativeRuntimeMeta("storyMemoryModel", promptAiConfig, compactMode);
   const currentEvent = readCurrentRuntimeEventContext(input.chapter, input.state);
   const memoryInputs = splitMemoryRefreshInputs(input.recentMessages);
@@ -5421,7 +5513,7 @@ export async function runStoryMemoryManager(input: {
         ...memoryInputs.eventDeltaMessages.map((m: any) => normalizeScalarText(m?.content)),
         ...memoryInputs.dialogueMessages.map((m: any) => normalizeScalarText(m?.content)),
       ].join("\n");
-      const budget = compactMode ? 800 : 2000;
+      const budget = memoryWorldBookBudget;
       const stickyMap = getWorldBookStickyMap(asRecord(asRecord(input.state).vars));
       const { entries: matched, stickyMap: nextSticky } = selectWorldBookForInjection(
         input.worldBookEntries, scanText, budget, "story_memory_manager", stickyMap,

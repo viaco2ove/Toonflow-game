@@ -4,6 +4,7 @@ import {
   buildWorldKnowledgeText,
   getGameDb,
   isFreeChapterRuntimeMode,
+  isFreeRuntimeFlowState,
   JsonRecord,
   normalizeChapterRuntimeOutline,
   normalizeWorldBookOutput,
@@ -529,28 +530,26 @@ export async function evaluateEventProgressByAi(
   // ★ 事件链 v2：自由模式门控 —— 自由模式不调用事件进度判定。
   //
   // 背景：
-  // - 自由模式（章节无完成条件 / 当前已进入 free_runtime 动态事件流）没有静态事件链，
-  //   事件进度判定要回答的「当前事件是否结束、下一步到哪」在这里没有意义；
+  // - 自由模式下没有静态事件提纲，事件进度判定要回答的「当前事件是否结束、下一步到哪」
+  //   在这里没有意义；
   // - 自由模式的事件推进完全由编排 AI 负责（编排结果里的 eventFacts 持续写入 digest），
   //   如果这里再跑一次判定，AI#2 会对着动态事件瞎猜，容易把 phase 错切到不存在的下一事件；
   // - 自由模式仍然需要事实记录，那部分由编排 AI + 记忆管理器负责，不依赖本判定。
   //
-  // 判定维度：
-  // - 章节维度：isFreeChapterRuntimeMode(chapter) —— 章节本身没有结束条件与 endingRules；
-  // - 运行时维度：当前事件已经是 free_runtime —— 章节有条件但事件已耗尽进入自由剧情。
-  const isFreeRuntimeFlow = normalizeScalarText(
-    (input.state as any)?.currentEvent?.eventFlowType
-    || (input.state as any)?.currentEventDigest?.eventFlowType
-    || "",
-  ) === "free_runtime";
-  if (isFreeChapterRuntimeMode(input.chapter) || isFreeRuntimeFlow) {
+  // ★ 判定维度（v2 修正）：
+  // - 之前用的是 `isFreeChapterRuntimeMode(chapter)`，那是**章节属性**（没有完成条件/切章规则），
+  //   会把「有完整静态事件链、但没有章节完成条件」的章节整个判成自由模式，
+  //   导致事件进度判定被跳过 → 事件永远停在第一个事件上（事件不推进）。
+  // - 现在改为**运行态**判定：只有真正进入自由模式（当前事件 flowType 已是 free_runtime，
+  //   或章节根本没有静态 phase）才跳过。
+  //   「自由章节」只说明这一章不判章结束、不按 endingRules 切章，与事件推进无关。
+  if (isFreeRuntimeFlowState(input.state, input.chapter)) {
     // 这里用 console.log 而不是 DebugLogUtil.log：自由模式跳过判定直接影响 AI 调用量，
     // 属于需要在生产日志里也能看到的关键行为，不应该只在 debug 开关打开时才可见。
     console.log("[story:event_progress:runtime] 自由模式：跳过事件进度判定", JSON.stringify({
       chapterId: Number(input.chapter?.id || 0),
       chapterTitle: normalizeScalarText(input.chapter?.title),
-      freeChapter: isFreeChapterRuntimeMode(input.chapter),
-      freeRuntimeFlow: isFreeRuntimeFlow,
+      runtimeFreeMode: true,
     }));
     return null;
   }

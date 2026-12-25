@@ -15,6 +15,7 @@
 import {
   RuntimeEventDigestState,
   isFreeChapterRuntimeMode,
+  isFreeRuntimeFlowState,
   readChapterProgressState,
   readDefaultRuntimeEventViewState,
 } from "@/lib/gameEngine";
@@ -205,23 +206,21 @@ export function buildUpcomingEventPreviews(
 /**
  * 判断会话当前是否处于自由模式。
  *
- * 判定维度（与后端 AI#2 门控保持一致）：
- * - 章节维度：`isFreeChapterRuntimeMode(chapter)` —— 章节没有完成条件也没有 endingRules；
- * - 运行时维度：当前事件的 eventFlowType 已是 `free_runtime` —— 章节有条件但事件已耗尽进入自由剧情。
+ * 判定维度（运行态，与后端 AI#2 门控保持一致）：
+ * - 当前事件的 flowType 已是 `free_runtime` —— 静态事件链已耗尽，进入自由剧情；
+ * - 章节根本没有静态 phase —— 天然没有事件链可推进。
+ *
+ * ★ 注意：「自由章节」（章节没有完成条件/endingRules）只是**章节属性**，
+ *   表示这一章不判章结束、不按 endingRules 切章；
+ *   它不代表事件链不用推进，因此不能用来判定自由模式。
+ *   否则带静态事件链的自由章节会被整个显示成自由模式，事件进度判定也被跳过，
+ *   结果就是事件永远停在第一个事件上。
  *
  * @param state 会话运行态
  * @param chapter 当前章节数据
  */
 export function resolveIsFreeMode(state: Record<string, any>, chapter: any): boolean {
-  if (isFreeChapterRuntimeMode(chapter)) return true;
-  const current = (state as any)?.currentEvent;
-  const digest = (state as any)?.currentEventDigest;
-  const flowType = String(
-    current?.eventFlowType
-    || digest?.eventFlowType
-    || "",
-  ).trim();
-  return flowType === "free_runtime";
+  return isFreeRuntimeFlowState(state, chapter);
 }
 
 /**
@@ -342,7 +341,13 @@ export function buildEventChainPanel(
  * @param chapter 当前章节数据（用于识别自由模式）
  */
 export function buildChapterJudgePanel(state: Record<string, any>, chapter?: any): Record<string, any> {
-  const isFreeMode = resolveIsFreeMode(state, chapter);
+  // ★ 章节判定是否适用，是**章节属性**问题：章节没有完成条件/endingRules 就无从判定。
+  //   这一点与「运行态是否已进入自由模式」是两个维度，需要同时考虑：
+  //   - 自由章节（无完成条件）：章节判定永远不适用；
+  //   - 运行态已进入自由模式（事件链耗尽）：章节判定同样不再适用。
+  const isRuntimeFreeMode = resolveIsFreeMode(state, chapter);
+  const isFreeChapter = isFreeChapterRuntimeMode(chapter);
+  const isFreeMode = isFreeChapter || isRuntimeFreeMode;
   const view = (state as any)?.lastChapterJudgeView;
 
   // 自由模式：没有章节结束条件，不调用章节判定，也就谈不上预测。
@@ -352,7 +357,9 @@ export function buildChapterJudgePanel(state: Record<string, any>, chapter?: any
     return {
       outcome: "free_mode",
       notApplicable: true,
-      notApplicableReason: "自由模式不进行章节判定，因此没有成功/失败/缓和预测；以下事实由编排结果累积产生",
+      notApplicableReason: isRuntimeFreeMode
+        ? "已进入自由模式（静态事件链已耗尽），不再进行章节判定，因此没有成功/失败/缓和预测；以下事实由编排结果累积产生"
+        : "本章节没有完成条件，不进行章节判定，因此没有成功/失败/缓和预测；以下事实由编排结果累积产生",
       reason: "",
       matchedRule: "",
       nextChapterId: null,

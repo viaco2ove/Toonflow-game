@@ -31,6 +31,10 @@ import { ensureWorldRolesWithAiParameterCards } from "@/lib/roleParameterCard";
 import { applyExplicitMemoryDirectiveToPlayerCard } from "@/modules/game-runtime/services/PlayerMemoryDirectiveService";
 import { getCurrentUserId } from "@/lib/requestContext";
 import {
+  getStoryRuntimeSettings,
+  resolveAiContextSpeed,
+} from "@/lib/storyRuntimeSettings";
+import {
   loadPublishedChapter,
   loadPublishedFirstChapter,
   loadPublishedChapters,
@@ -3501,7 +3505,10 @@ async function addSessionMessageInner(input: AddSessionMessageInput, sessionId: 
  * - 模型：storyOrchestratorModel（与 task speaker / director 一致）
  * - 失败兜底：返回 3 条与角色/章节相关的中性提示，永不抛错
  */
-export async function generatePlayTips(sessionIdInput: string): Promise<{ tips: string[]; source: "ai" | "fallback"; latencyMs: number }> {
+export async function generatePlayTips(
+  sessionIdInput: string,
+  options?: { onTip?: (tip: string, index: number) => void | Promise<void> },
+): Promise<{ tips: string[]; source: "ai" | "fallback"; latencyMs: number }> {
   const sessionId = String(sessionIdInput || "").trim();
   if (!sessionId) {
     throw new SessionServiceError(400, "sessionId 不能为空");
@@ -3535,11 +3542,49 @@ export async function generatePlayTips(sessionIdInput: string): Promise<{ tips: 
       ?? normalizeChapterOutput(await db("t_storyChapter").where({ id: currentChapterId, worldId: Number(sessionRow.worldId || 0) }).first())
     : null;
 
+  // ★ 运行时配置（提示词配置页「模型调整」→ AI 提示参数-上下文与接口速度）。
+  // 这组参数只作用于玩家行动提示器 (play_tip)：
+  // - 模式「不设置」：跟随「使用公共配置」勾选状态；没勾选时 play_tip 完全走代码原始默认值。
+  // - 模式「极速」：用本模块自己填的那组值，并让 play_tip 走快模型槽位 + 紧凑裁剪。
+  // - 模式「个性化」：用本模块自己填的那组值，模型槽位照常（编排师）。
+  const playTipRuntimeSettings = await getStoryRuntimeSettings(currentUserId);
+  const playTipResolved = resolveAiContextSpeed(playTipRuntimeSettings);
+  // 是否有任何一组值真正生效：
+  // - 模式「极速」/「个性化」→ 本模块自己填的那组；
+  // - 模式「不设置」→ 跟随「使用公共配置」（没勾选时各值都是 null，等于不生效）。
+  const playTipValuesActive = playTipResolved.mode === "fast"
+    || playTipResolved.mode === "personalized"
+    || playTipResolved.ctxSpeakerTurns != null
+    || playTipResolved.ctxSpeakerChars != null
+    || playTipResolved.ctxOtherRoleCount != null
+    || playTipResolved.ctxWorldBookBudget != null;
+  // 最近对话条数：极速默认 2 条，其余沿用程序原来的 10 条。
+  const playTipDialogueTurns = Number(playTipResolved.ctxSpeakerTurns ?? (playTipResolved.fastEnabled ? 2 : 10));
+  // 最近对话总字数：极速默认 180 字，其余沿用程序原来的上限（每条 80 字 × 10 条）。
+  const playTipDialogueChars = Number(playTipResolved.ctxSpeakerChars ?? (playTipResolved.fastEnabled ? 180 : 800));
+  // NPC 卡数量上限：null = 不额外限制（沿用程序原行为）。
+  const playTipNpcCount = playTipResolved.ctxOtherRoleCount != null ? Number(playTipResolved.ctxOtherRoleCount) : null;
+  // NPC 卡单卡文本长度：极速默认 120 字，其余 400 字。
+  const playTipNpcCardChars = playTipResolved.fastEnabled ? 120 : 400;
+  // 世界书注入预算：极速默认 800 字，其余沿用程序的全局预算。
+  const playTipWorldBookBudget = Number(
+    playTipResolved.ctxWorldBookBudget ?? (playTipResolved.fastEnabled ? 800 : GLOBAL_WORLD_BOOK_TOKEN_BUDGET),
+  );
+  // 世界书预算是否由用户显式设置（显式设置才做按字硬裁剪）。
+  const playTipWorldBookBudgetExplicit = playTipResolved.ctxWorldBookBudget != null;
+
   const rawRecentMessages = await db("t_sessionMessage").where({ sessionId }).orderBy("id", "desc").limit(10);
   const recentMessages = buildRecentMessages(rawRecentMessages, state);
-  const dialogueText = recentMessages
-    .map(m => `${m.role || "?"}：${String((m as any).content || "").slice(0, 80)}`)
-    .join("\n");
+  // 默认（没有任何一组值生效）时与改动前逐字一致：10 条、每条最多 80 字、不做总长裁剪。
+  const dialogueText = playTipValuesActive
+    ? recentMessages
+      .slice(0, Math.max(1, playTipDialogueTurns))
+      .map(m => `${m.role || "?"}：${String((m as any).content || "").slice(0, 80)}`)
+      .join("\n")
+      .slice(-Math.max(80, playTipDialogueChars))
+    : recentMessages
+      .map(m => `${m.role || "?"}：${String((m as any).content || "").slice(0, 80)}`)
+      .join("\n");
 
   // 当前任务（如有）
   const vars = (state.vars || {}) as Record<string, any>;
@@ -3551,9 +3596,17 @@ export async function generatePlayTips(sessionIdInput: string): Promise<{ tips: 
     : String(activeTask?.process || "").trim();
 
   // NPC 卡 / 全局背景
+  // 默认（没有任何一组值生效）时与改动前逐字一致：全部 NPC、卡片文本不截断。
   const npcList = collectTaskNpcList(world, state);
-  const npcCards = npcList.length
-    ? npcList.map(n => `- ${n.name}（${n.roleType || "npc"}）：${n.card || ""}`).join("\n")
+  const playTipNpcList = playTipValuesActive && playTipNpcCount != null
+    ? npcList.slice(0, Math.max(0, playTipNpcCount))
+    : npcList;
+  const npcCards = playTipNpcList.length
+    ? playTipNpcList.map(n => {
+      const card = String(n.card || "");
+      const text = playTipValuesActive ? card.slice(0, playTipNpcCardChars) : card;
+      return `- ${n.name}（${n.roleType || "npc"}）：${text}`;
+    }).join("\n")
     : "（无可用 NPC）";
 
   // 全局背景：优先 globalBackground，回退 intro / background
@@ -3582,7 +3635,12 @@ export async function generatePlayTips(sessionIdInput: string): Promise<{ tips: 
       const scanText = [dialogueText].filter(Boolean).join("\n");
       const wbRows = await db("t_worldBook").where({ worldId: wId }).select("*");
       const wbEntries = normalizeWorldBookOutput(wbRows);
-      worldKnowledgeTip = buildWorldKnowledgeText(wbEntries, scanText, GLOBAL_WORLD_BOOK_TOKEN_BUDGET, "play_tip");
+      worldKnowledgeTip = buildWorldKnowledgeText(wbEntries, scanText, playTipWorldBookBudget, "play_tip");
+      // ★ 按字数硬上限裁剪：世界书里的「常驻条目」会绕过 token 预算直接注入，
+      //   只调预算压不下去，所以这里再按「世界书注入预算（字）」做一次硬裁剪。
+      if (playTipWorldBookBudgetExplicit && playTipWorldBookBudget > 0) {
+        worldKnowledgeTip = worldKnowledgeTip.slice(0, playTipWorldBookBudget);
+      }
     } catch (e) {
       console.warn("[play_tip] 世界书加载失败", e);
     }
@@ -3601,7 +3659,12 @@ export async function generatePlayTips(sessionIdInput: string): Promise<{ tips: 
     playerCard,
     playerHandle,
     worldKnowledge: worldKnowledgeTip,
-  });
+    // ★ 极速模式：play_tip 走「快速角色发言」模型槽位（未绑定时自动回退编排师槽位）。
+    modelKey: playTipResolved.fastEnabled ? "storyFastSpeakerModel" : undefined,
+    modelFallbackKey: "storyOrchestratorModel",
+    // ★ 极速模式：play_tip 的接口超时走本模块自己填的那组值。
+    timeoutSeconds: playTipResolved.timeoutSeconds,
+  }, options);
 
   return result;
 }

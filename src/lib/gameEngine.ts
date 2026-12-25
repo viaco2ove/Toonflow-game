@@ -1159,6 +1159,13 @@ export function normalizeChapterRuntimeOutline(input: unknown): ChapterRuntimeOu
 
 // 自由章节没有结束条件，也不依赖 endingRules 切章。
 // 这类章节在静态事件耗尽后，允许继续生成新的动态事件。
+//
+// ★ 概念边界（重要）：
+// 「自由章节」是**章节属性**——只说明这一章没有完成条件/切章规则，
+// 并不代表这一章的静态事件链不需要推进。
+// 「自由模式」是**运行态**——只有静态事件链耗尽后才成立（见 isFreeRuntimeFlowState）。
+// 两者不能混用：用章节属性去判断"要不要推进事件"，会让带静态事件链的自由章节
+// 永远停在第一个事件上（事件进度判定被跳过 → 事件不推进）。
 export function isFreeChapterRuntimeMode(chapter: any): boolean {
   if (!chapter) return false;
   const outline = normalizeChapterRuntimeOutline(chapter?.runtimeOutline);
@@ -1172,6 +1179,62 @@ export function isFreeChapterRuntimeMode(chapter: any): boolean {
     || Number(outline.endingRules.nextChapterId || 0) > 0,
   );
   return !hasCompletionCondition && !hasEndingRules;
+}
+
+/**
+ * 判断运行态是否真正进入了「自由模式」。
+ *
+ * 判定依据（运行态，而不是章节属性）：
+ * - 当前事件的 flowType 已是 `free_runtime`（事件链耗尽后由编排/任务系统写入）；或
+ * - 章节没有静态 phase（天然没有事件链可推进）。
+ *
+ * 用法：凡是问"现在是不是自由模式"的都应该用这个；
+ * `isFreeChapterRuntimeMode` 只回答"这一章有没有完成条件/切章规则"。
+ *
+ * @param state 会话运行态
+ * @param chapter 当前章节（用于判断是否根本没有静态事件链）
+ */
+export function isFreeRuntimeFlowState(state: unknown, chapter?: any): boolean {
+  if (!isRecord(state)) return false;
+  const progress = readChapterProgressState(state);
+  // ★ 运行态 flowType 的权威来源是 dynamicEvents 里当前事件那条记录
+  //   （digest 是派生视图，state 里不一定有 currentEventDigest 字段）。
+  const dynamicEvents = normalizeRuntimeDynamicEventList(state.dynamicEvents);
+  const currentEventIndex = Number(progress.eventIndex || 0);
+  const currentDynamicEvent = currentEventIndex > 0
+    ? dynamicEvents.find((item) => Number(item.eventIndex) === currentEventIndex) || null
+    : null;
+  const flowType = String(
+    currentDynamicEvent?.flowType
+    || (isRecord(state.currentEventDigest) ? state.currentEventDigest.eventFlowType : "")
+    || "",
+  ).trim();
+  if (flowType !== "free_runtime") {
+    // 章节根本没有静态 phase 时，运行时也就没有事件链可推进，等价于自由模式。
+    if (chapter) {
+      const outline = normalizeChapterRuntimeOutline(chapter?.runtimeOutline);
+      if (!outline.phases.length) return true;
+    }
+    return false;
+  }
+  // ★ 已经标成 free_runtime，还要确认静态事件链真的走完了。
+  //   否则就是"提前进入自由模式"（例如历史会话里 phaseId 被清空、
+  //   或者事件索引越界导致误判），此时应该回到静态链继续推进，而不是双轨停摆。
+  if (chapter) {
+    const outline = normalizeChapterRuntimeOutline(chapter?.runtimeOutline);
+    if (outline.phases.length) {
+      const completedEvents = Array.isArray(progress.completedEvents)
+        ? progress.completedEvents.map((item) => String(item || "").trim())
+        : [];
+      const allPhasesCompleted = outline.phases.every((phase) => {
+        const phaseId = String(phase?.id || "").trim();
+        if (!phaseId) return true;
+        return completedEvents.includes(`phase:${phaseId}`);
+      });
+      if (!allPhasesCompleted) return false;
+    }
+  }
+  return true;
 }
 
 // ============================================================================
