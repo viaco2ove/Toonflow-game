@@ -81,6 +81,7 @@ import { evaluateTaskProgress } from "@/modules/game-runtime/agents/taskMode/Tas
 import { directTaskNarrative } from "@/modules/game-runtime/agents/taskMode/TaskDirectorAgent";
 import { evaluateTaskCompletion } from "@/modules/game-runtime/agents/taskMode/TaskCompletionAgent";
 import { analyzeIntentWithAi as analyzeTaskIntent } from "@/modules/game-runtime/agents/intentAnalyzer/IntentClassifier";
+import { resolveIntentAnalysisTiming } from "@/modules/game-runtime/services/agentRuntimeParams";
 import { runTaskProgressEngine } from "@/modules/game-runtime/engines/TaskProgressEngine";
 import {
   applyAttributeChanges,
@@ -4656,6 +4657,15 @@ async function orchestrateSessionTurnInner(
       if (fastIntent && fastIntent.intent === "create_task") {
         intentDescription = String(fastIntent.params?.task_description || "").trim() || null;
       } else if (!fastIntent) {
+        // ★ 意图分类时机（默认 userSpeech=用户说话）：编排阶段默认跳过 AI 分类，
+        //   同一条消息的意图分类已在用户说话（addMessage）链路跑过；
+        //   只有时机为「编排 / 双重」时才在这里跑。# 命令快路径不受影响（上面已执行）。
+        const intentTiming = await resolveIntentAnalysisTiming(currentUserId);
+        if (intentTiming === "userSpeech") {
+          DebugLogUtil.log("story:intent:analysis", "orchestration 阶段跳过 AI 分类（意图分类时机=用户说话）", {
+            messagePreview: playerMsg.slice(0, 60),
+          });
+        } else {
         // Slow path: AI 分类
         console.log("[story:intent:analysis] orchestration 阶段进入 AI 分类", {
           messagePreview: playerMsg.slice(0, 60),
@@ -4678,6 +4688,7 @@ async function orchestrateSessionTurnInner(
           intentSource = "ai";
           intentConfidence = aiResult.confidence;
         }
+        } // end else（意图分类时机允许编排阶段才跑 AI 分类）
       }
 
       if (intentDescription) {

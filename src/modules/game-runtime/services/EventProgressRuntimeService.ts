@@ -18,6 +18,14 @@ import {
 import { DebugLogUtil } from "@/utils/debugLogUtil";
 import { z } from "zod";
 import {GLOBAL_WORLD_BOOK_TOKEN_BUDGET} from "@/constants/gobal.const";
+import {
+  applyAgentTimeout,
+  resolveAgentMaxRetries,
+  resolveAgentParams,
+  resolveAgentRecentTurns,
+  resolveAgentWorldBookBudget,
+} from "@/modules/game-runtime/services/agentRuntimeParams";
+import { recordAgentDiagnostic } from "@/modules/game-runtime/services/agentDiagnostics";
 
 /**
  * 事件进度检测输入。
@@ -225,8 +233,14 @@ async function resolveEventProgressModel(userId?: number) {
 
 /**
  * 组装给事件进度检测 agent 的最小输入快照。
+ *
+ * @param input          检测输入
+ * @param recentTurnsLimit 带进快照的最近对话条数上限（编排请求参数可覆盖）
  */
-function buildEventProgressInputSnapshot(input: EvaluateEventProgressInput): JsonRecord {
+function buildEventProgressInputSnapshot(
+  input: EvaluateEventProgressInput,
+  recentTurnsLimit: number = 10,
+): JsonRecord {
   // 事件进度检测和编排、判章必须使用同一套"phase 感知事件读取逻辑"，
   // 否则 phaseId 已经进到事件2，但这里仍按旧 digest 读到事件1，就会出现 1/2/0 混乱。
   const chapterProgress = readChapterProgressState(input.state) as unknown as Record<string, unknown>;
@@ -248,7 +262,7 @@ function buildEventProgressInputSnapshot(input: EvaluateEventProgressInput): Jso
 
   const recentDialogue = Array.isArray(input.recentMessages)
     ? input.recentMessages
-        .slice(-10)
+        .slice(-(recentTurnsLimit || 10))
         .map((item) => {
           // 打印 map 处理中的每一个 item
              DebugLogUtil.log("story:event_progress:runtime", "[stage][buildEventProgressInputSnapshot]", JSON.stringify({
@@ -555,7 +569,13 @@ export async function evaluateEventProgressByAi(
   }
   // story-event-progress
   const systemPrompt = await loadEventProgressPrompt();
-  const inputSnapshot = buildEventProgressInputSnapshot(input);
+  // ★ 编排请求参数（设置页「模型调整 → 编排请求参数 → 事件进度参数」）。
+  //   默认全部为 null → 完全沿用程序代码里的原始默认值（世界书 GLOBAL 预算 / 最近 10 条对话 / 不重试）。
+  const agentParams = await resolveAgentParams(input.userId, "eventProgress");
+  const inputSnapshot = buildEventProgressInputSnapshot(
+    input,
+    resolveAgentRecentTurns(agentParams, 10),
+  );
   const userPrompt = JSON.stringify(inputSnapshot, null, 2);
   if (!systemPrompt) {
     buildEventProgressStats({
@@ -589,7 +609,8 @@ export async function evaluateEventProgressByAi(
       ].filter(Boolean).join("\n");
       const wbRows = await getGameDb()("t_worldBook").where({ worldId: wId }).select("*");
       const wbEntries = normalizeWorldBookOutput(wbRows);
-      worldKnowledge = buildWorldKnowledgeText(wbEntries, scanText, GLOBAL_WORLD_BOOK_TOKEN_BUDGET, "event_progress_judge");
+      const worldBookBudget = resolveAgentWorldBookBudget(agentParams, GLOBAL_WORLD_BOOK_TOKEN_BUDGET);
+      worldKnowledge = buildWorldKnowledgeText(wbEntries, scanText, worldBookBudget, "event_progress_judge");
     } catch (e) {
       console.warn("[event_progress_judge] 世界书加载失败", e);
     }
@@ -602,6 +623,8 @@ export async function evaluateEventProgressByAi(
   let invokeMs = 0;
   try {
     const modelConfig = await resolveEventProgressModel(input.userId);
+    // ★ 编排请求参数：该 Agent 自己的接口超时（未设置时沿用公共组 / 不限时）。
+    applyAgentTimeout(modelConfig as Record<string, unknown>, agentParams);
     requestStage = "invoke_model";
     logEventProgressKeyNode("storyEventProgressModel:invoke:start", input.traceMeta, {
       chapterId: Number(input.chapter?.id || 0),
@@ -623,7 +646,7 @@ export async function evaluateEventProgressByAi(
           { role: "system", content: systemPrompt },
           { role: "user", content: prompt },
         ],
-        maxRetries: 0,
+        maxRetries: resolveAgentMaxRetries(agentParams, 0),
       },
       modelConfig as any,
     );
@@ -707,6 +730,8 @@ export async function evaluateEventProgressByAi(
       stage: requestStage,
       message: (err as any)?.message || String(err),
     });
+    // ★ 中间 Agent 异常诊断：让用户能看见「事件进度检测」这一步出问题了。
+    recordAgentDiagnostic("eventProgress", (err as any)?.message || String(err));
     return null;
   }
 }

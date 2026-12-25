@@ -56,7 +56,9 @@ import {
 import {
   resolveSpeakerModeDecision,
 } from "@/modules/game-runtime/engines/SpeakerRouteEngine";
-import { getStoryRuntimeSettings, resolvePublicContextSpeed } from "@/lib/storyRuntimeSettings";
+import { getStoryRuntimeSettings, resolveAgentRequestParams, resolvePublicContextSpeed } from "@/lib/storyRuntimeSettings";
+import { applyAgentTimeout, resolveAgentMaxRetries, resolveAgentWorldBookBudget } from "@/modules/game-runtime/services/agentRuntimeParams";
+import { recordAgentDiagnostic } from "@/modules/game-runtime/services/agentDiagnostics";
 import { DebugLogUtil } from "@/utils/debugLogUtil";
 import { summarizeRoleList } from "@/utils/logSummary";
 
@@ -1488,6 +1490,82 @@ function normalizeGeneratedLine(input: unknown, limit = 220): string {
     .trim();
   if (!text) return "";
   return text.length > limit ? `${text.slice(0, limit)}...` : text;
+}
+
+/**
+ * ★ 台词首尾直引号清理 —— 流式增量版装饰器。
+ *
+ * 背景：非流式路径的台词会经过 normalizeGeneratedLine 统一剥掉首尾引号，
+ * 但真流式路径的增量（delta）此前原样推给前端气泡和语音分句，
+ * 模型偶尔把整句台词包上直引号（如 "你好"）时会原样显示/读出来。
+ *
+ * 规则（安全优先，只处理「包装型」直引号）：
+ * - 开头：跳过前导空白后，把连续的直引号（" 与 '）整体视为包装符号剥掉；
+ * - 结尾：只有「开头剥过直引号」时，才在流结束时对称剥掉结尾的连续直引号；
+ *   开头没有直引号时结尾一律不动，避免误伤 他说"你好" 这种正常引用；
+ * - 中文弯引号（“”）完全不碰。
+ *
+ * 中间态：结尾疑似包装的直引号先缓冲，遇到非引号字符立即原样放行，
+ * 流结束时按上述规则决定放行还是丢弃。
+ *
+ * @param onDelta 上游原始增量回调
+ */
+function createStraightQuoteTrimmedDeltaEmitter(
+  onDelta: (delta: string) => void | Promise<void>,
+): { emit: (piece: string) => Promise<void>; flush: () => Promise<void> } {
+  // leadBuffer 不为 null 表示「头部还在判定中」；置为 null 表示头部已判定完毕。
+  let leadBuffer: string | null = "";
+  let leadingDropped = false;
+  let tailBuffer = "";
+  const isQuoteChar = (ch: string) => ch === '"' || ch === "'";
+  const emitRaw = async (piece: string) => {
+    if (!piece) return;
+    await Promise.resolve(onDelta(piece));
+  };
+  const emit = async (piece: string) => {
+    let text = String(piece || "");
+    if (!text) return;
+    if (leadBuffer !== null) {
+      // 头部判定：连续吃掉空白与直引号；整片都是空白/引号时继续缓冲等下一片。
+      leadBuffer += text;
+      let idx = 0;
+      while (idx < leadBuffer.length && (/\s/.test(leadBuffer[idx]) || isQuoteChar(leadBuffer[idx]))) idx++;
+      if (idx >= leadBuffer.length) return;
+      const head = leadBuffer.slice(0, idx);
+      const rest = leadBuffer.slice(idx);
+      leadingDropped = [...head].some(isQuoteChar);
+      leadBuffer = null;
+      if (rest) {
+        text = rest;
+      } else {
+        return;
+      }
+    }
+    // 尾部缓冲：把结尾的连续直引号暂扣，遇到非引号字符立刻放行（说明不是包装符号）。
+    let end = text.length;
+    while (end > 0 && isQuoteChar(text[end - 1])) end--;
+    const head = text.slice(0, end);
+    const tailQuotes = text.slice(end);
+    if (tailBuffer) {
+      await emitRaw(tailBuffer);
+      tailBuffer = "";
+    }
+    if (head) await emitRaw(head);
+    tailBuffer = tailQuotes;
+  };
+  const flush = async () => {
+    if (leadBuffer !== null) {
+      // 整条流都是空白/引号：视作没有有效台词，什么都不放行。
+      leadBuffer = null;
+      return;
+    }
+    if (!tailBuffer) return;
+    // 流结束：开头剥过直引号时，结尾的连续直引号按包装符号对称剥掉；否则原样放行。
+    const tail = leadingDropped ? "" : tailBuffer;
+    tailBuffer = "";
+    if (tail) await emitRaw(tail);
+  };
+  return { emit, flush };
 }
 
 /**
@@ -4065,6 +4143,8 @@ function buildOrchestratorPromptPayload(input: {
   worldBookEntries?: WorldBookEntry[];
   /** 世界书注入预算（提示词配置页「公共上下文与接口速度」）；未传则按紧凑/完整档默认 */
   worldBookBudget?: number;
+  /** 带进 prompt 的最近对话条数上限（编排请求参数「编排师参数」可覆盖；null = 沿用程序默认） */
+  recentTurnsLimit?: number | null;
 }): OrchestratorPromptPayload {
   const shouldSuppressCompletedGuide = shouldSuppressCompletedFreeChapterGuidePrompt({
     chapter: input.chapter,
@@ -4173,9 +4253,11 @@ function buildOrchestratorPromptPayload(input: {
       })(),
 
     // recentDialogue / latestPlayerMessage 是这轮最直接的触发因素，决定模型怎么承接上下文。
+    // ★ recentTurnsLimit：编排请求参数「编排师参数」可覆盖最近对话条数；
+    //   未设置时沿用程序默认值（紧凑档 10 条 / 完整档 12 条）。
     recentDialogue: input.compactMode
-      ? recentDialogueItems(input.recentMessages, 10, 900)
-      : recentDialogueItems(input.recentMessages),
+      ? recentDialogueItems(input.recentMessages, input.recentTurnsLimit || 10, 900)
+      : recentDialogueItems(input.recentMessages, input.recentTurnsLimit || 12, 0),
     latestPlayerMessage: normalizeScalarText(input.playerMessage),
     traceMeta: normalizeTraceMeta(input.traceMeta),
   };
@@ -4868,6 +4950,9 @@ export async function runStorySpeakerContent(input: {
     if (input.onDelta) {
       // ★ 真流式：模型边生成边把增量文本抛给调用方。
       // 这里 await 回调是为了给上游一个背压窗口（路由侧通常用它做分片节流）。
+      // ★ 台词首尾直引号清理：流式增量原样透传会漏掉包装型直引号（气泡/语音都会带引号），
+      //   这里包一层装饰器，与非流式路径的 normalizeGeneratedLine 行为对齐（只剥直引号，安全对称）。
+      const quoteTrimmer = createStraightQuoteTrimmedDeltaEmitter(input.onDelta);
       const streamResult = await u.ai.text.stream(speakerInvokeInput as any, promptAiConfig as any);
       let streamShapeDecided = false;
       let suppressStream = false;
@@ -4886,8 +4971,10 @@ export async function runStorySpeakerContent(input: {
           }
         }
         if (suppressStream) continue;
-        await Promise.resolve(input.onDelta(piece));
+        await quoteTrimmer.emit(piece);
       }
+      // 流结束：放行（或按规则丢弃）缓冲的结尾直引号。
+      await quoteTrimmer.flush();
       // 某些模型/网关不吐 text-delta，退回非流式调用保证不丢内容。
       if (!rawText.trim()) {
         rawText = "";
@@ -5155,9 +5242,15 @@ async function doRunNarrativePlan(input: OrchestratorInput): Promise<NarrativePl
   // payload 的具体拼装细节已经全部挪到 buildOrchestratorPromptPayload 里。
   // ★ 世界书注入预算（提示词配置页「模型调整」→ 上下文与接口速度）。
   //   未生效（参数模式「不设置」且没勾「使用公共配置」/ 或该项没填）时，沿用程序默认值（紧凑档 800 / 完整档 2000），与改动前完全一致。
+  // ★ 编排请求参数「编排师参数」：自己的档位优先于公共组；
+  //   参数模式「不设置」时仍走公共组 → 公共组也没勾时回到程序默认值，与改动前完全一致。
   const orchestratorRuntimeSettings = await getStoryRuntimeSettings(input.userId);
-  const orchestratorWorldBookBudget = Number(
-    resolvePublicContextSpeed(orchestratorRuntimeSettings).ctxWorldBookBudget ?? (compactMode ? 800 : 2000),
+  const orchestratorAgentParams = resolveAgentRequestParams(orchestratorRuntimeSettings, "orchestrator");
+  // ★ 编排请求参数：该 Agent 自己的接口超时（未设置时沿用公共组 / 不限时）。
+  applyAgentTimeout(promptAiConfig as Record<string, unknown>, orchestratorAgentParams);
+  const orchestratorWorldBookBudget = resolveAgentWorldBookBudget(
+    orchestratorAgentParams,
+    compactMode ? 800 : 2000,
   );
   const payload = buildOrchestratorPromptPayload({
     world: input.world,
@@ -5174,6 +5267,7 @@ async function doRunNarrativePlan(input: OrchestratorInput): Promise<NarrativePl
     playerMessage: input.playerMessage,
     worldBookEntries: input.worldBookEntries,
     worldBookBudget: orchestratorWorldBookBudget,
+    recentTurnsLimit: orchestratorAgentParams.ctxRecentTurns,
   });
   const hasPlayerInput = payload.latestPlayerMessage.length > 0;
   const isSkip = payload.latestPlayerMessage === ".";
@@ -5273,7 +5367,7 @@ async function doRunNarrativePlan(input: OrchestratorInput): Promise<NarrativePl
             content: userPrompt,
           },
         ],
-        maxRetries: input.maxRetries ?? 0,
+        maxRetries: resolveAgentMaxRetries(orchestratorAgentParams, input.maxRetries ?? 0),
       },
       promptAiConfig as any,
     );
@@ -5345,6 +5439,8 @@ async function doRunNarrativePlan(input: OrchestratorInput): Promise<NarrativePl
       expectedRole: turnState.expectedRole,
       message: (err as any)?.message || String(err),
     });
+    // ★ 中间 Agent 异常诊断：让用户能看见「编排师」这一步出问题了。
+    recordAgentDiagnostic("orchestrator", (err as any)?.message || String(err));
     if (isProviderBalanceOrQuotaError(err)) {
       throw createRuntimeModelError("orchestrator", "当前故事编排模型余额不足，请充值或切换模型后重试");
     }

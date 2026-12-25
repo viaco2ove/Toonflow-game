@@ -19,6 +19,66 @@ export type StoryAiReasoningEffort = "none" | "minimal" | "low" | "medium" | "hi
  */
 export type StoryAiParamMode = "unset" | "fast" | "personalized";
 
+/**
+ * ★ 编排请求参数的「参数模式」（每个编排 Agent 一组）。
+ *
+ * 与上面的 StoryAiParamMode 是**两套独立的东西**：
+ * - StoryAiParamMode 只作用于玩家行动提示器 (play_tip)；
+ * - 本类型作用于「编排请求参数」里的四个编排 Agent：
+ *   事件进度检测 / 编排阶段意图分析 / 章节判定 / 编排师。
+ *
+ * 取值：
+ * - unset（不设置）：跟随公共组的「使用公共配置」勾选状态；
+ *   没勾选时完全走程序代码里的原始默认值（与本功能改动前完全一致）。
+ * - fast（极速）：使用程序内置的「极速档」上下文与接口速度，
+ *   用户在该组填的自定义值可覆盖档位里的对应项。
+ * - balanced（均衡）：使用程序内置的「均衡档」，同样可被自定义值覆盖。
+ * - custom（自定义）：完全由用户在该组填的值决定；没填的项沿用程序原始默认值。
+ */
+export type StoryAgentParamMode = "unset" | "fast" | "balanced" | "custom";
+
+/**
+ * ★ 意图分类时机：同一条用户消息的 AI 意图分类在哪些链路上跑。
+ *
+ * 背景：用户发言后，addMessage 链（小游戏拦截器内）和 orchestration 链
+ * 都会对同一条消息各跑一次「AI 意图分类」（用于识别 create_task 等任务意图），
+ * 模型慢 / 厂商异常时白等两遍。
+ *
+ * 取值：
+ * - userSpeech（用户说话，默认）：只在用户说话（addMessage）链路分类，
+ *   编排链路跳过 AI 分类（# 命令快路径不受影响，仍然免费执行）；
+ * - orchestration（编排）：只在编排（/game/orchestration）链路分类，
+ *   用户说话链路跳过 AI 分类；
+ * - both（双重）：两条链路都跑（与新增本配置之前的行为一致）。
+ */
+export type StoryIntentAnalysisTiming = "userSpeech" | "orchestration" | "both";
+
+/**
+ * ★ 单个编排 Agent 的「上下文与接口速度」参数。
+ *
+ * 字段（null = 未设置，由调用方沿用程序代码里的原始默认值）：
+ * - ctxWorldBookBudget：世界书注入预算（token 预算，常驻/粘性条目不计入）
+ * - ctxRecentTurns：带进 prompt 的最近对话条数（null = 沿用程序默认，可能是不限制）
+ * - speedTimeoutSeconds：文本模型接口超时秒数（null / 0 = 不限制）
+ * - speedMaxRetries：失败重试次数（null = 沿用调用点原值）
+ */
+export interface StoryAgentRequestParams {
+  ctxWorldBookBudget: number | null;
+  ctxRecentTurns: number | null;
+  speedTimeoutSeconds: number | null;
+  speedMaxRetries: number | null;
+}
+
+/** 编排请求参数涉及的四个 Agent（key 同时用于前端分组标识）。 */
+export const ORCHESTRATION_AGENT_KEYS = [
+  "eventProgress",
+  "intentAnalysis",
+  "chapterJudge",
+  "orchestrator",
+] as const;
+
+export type OrchestrationAgentKey = (typeof ORCHESTRATION_AGENT_KEYS)[number];
+
 export interface StoryRuntimeSettings {
   storyOrchestratorPayloadMode: StoryOrchestratorPayloadMode;
   storyMemoryPayloadMode: StoryOrchestratorPayloadMode;
@@ -55,7 +115,7 @@ export interface StoryRuntimeSettings {
    * - ctxSpeakerTurns：角色发言带进 prompt 的最近对话条数（程序默认 5）
    * - ctxSpeakerChars：角色发言上下文字符上限（程序默认 520）
    * - ctxOtherRoleCount：同场其他角色的数量上限（程序默认 4）
-   * - ctxWorldBookBudget：世界书注入的字符预算（程序默认 2000）
+   * - ctxWorldBookBudget：世界书注入的 token 预算（程序默认 2000）
    *
    * 这组参数只在参数模式为「不设置」且勾选了「使用公共配置」时生效。
    */
@@ -91,6 +151,39 @@ export interface StoryRuntimeSettings {
   fastSpeedTimeoutSeconds: number | null;
   fastSpeedChunkSize: number | null;
   fastSpeedChunkDelayMs: number | null;
+  /**
+   * ★ 「编排请求参数」——四个编排 Agent 各自的参数模式。
+   *
+   * - unset（不设置，默认）：跟随公共组的「使用公共配置」勾选状态；
+   *   没勾选时该 Agent 完全走程序代码里的原始默认值（与本功能改动前完全一致）。
+   * - fast（极速）：使用程序内置的极速档上下文与接口速度（用户填的自定义值可覆盖对应项）。
+   * - balanced（均衡）：使用程序内置的均衡档（同上，可被自定义值覆盖）。
+   * - custom（自定义）：完全由用户在该组填的值决定；没填的项沿用程序原始默认值。
+   */
+  eventProgressParamMode: StoryAgentParamMode;
+  eventProgressParams: StoryAgentRequestParams;
+  intentAnalysisParamMode: StoryAgentParamMode;
+  intentAnalysisParams: StoryAgentRequestParams;
+  /**
+   * ★ 意图分类时机（默认 userSpeech = 用户说话）。
+   *
+   * 控制「AI 意图分类」在用户说话（addMessage）链路 / 编排（orchestration）链路
+   * 哪里执行，避免同一条消息被分类两遍。# 命令快路径两条链路都保留（不调模型，零成本）。
+   */
+  intentAnalysisTiming: StoryIntentAnalysisTiming;
+  chapterJudgeParamMode: StoryAgentParamMode;
+  chapterJudgeParams: StoryAgentRequestParams;
+  orchestratorParamMode: StoryAgentParamMode;
+  orchestratorParams: StoryAgentRequestParams;
+  /**
+   * ★ 「中间 agent 异常静默」开关（默认 false = 不静默）。
+   *
+   * 默认不静默：事件进度 / 编排阶段意图分析 / 章节判定 / 编排师 任一环节出问题，
+   * 前端都能看见提示（编排失败走既有 HTTP 500 提示，其余走 agentWarnings 提示）。
+   *
+   * 勾选后：这些中间环节的异常一律静默吞掉，不打扰用户。
+   */
+  silentAgentErrors: boolean;
 }
 
 const DEFAULT_STORY_RUNTIME_SETTINGS: StoryRuntimeSettings = {
@@ -116,6 +209,16 @@ const DEFAULT_STORY_RUNTIME_SETTINGS: StoryRuntimeSettings = {
   fastSpeedTimeoutSeconds: null,
   fastSpeedChunkSize: null,
   fastSpeedChunkDelayMs: null,
+  eventProgressParamMode: "unset",
+  eventProgressParams: createDefaultAgentRequestParams(),
+  intentAnalysisParamMode: "unset",
+  intentAnalysisParams: createDefaultAgentRequestParams(),
+  intentAnalysisTiming: "userSpeech",
+  chapterJudgeParamMode: "unset",
+  chapterJudgeParams: createDefaultAgentRequestParams(),
+  orchestratorParamMode: "unset",
+  orchestratorParams: createDefaultAgentRequestParams(),
+  silentAgentErrors: false,
 };
 
 const STORY_RUNTIME_SETTINGS_KEY = "__storyRuntimeSettings";
@@ -200,6 +303,195 @@ function normalizeUserId(userId?: number): number {
   return Number.isFinite(resolvedUserId) && resolvedUserId > 0 ? resolvedUserId : 0;
 }
 
+/**
+ * 归一化「编排请求参数」的参数模式：unset / fast / balanced / custom。
+ *
+ * 非法值一律回落到「不设置」，保证默认行为与改动前完全一致。
+ */
+function normalizeAgentParamMode(input: unknown): StoryAgentParamMode {
+  const value = String(input || "").trim().toLowerCase();
+  if (value === "fast") return "fast";
+  if (value === "balanced") return "balanced";
+  if (value === "custom") return "custom";
+  return "unset";
+}
+
+/** 构造一份「全部未设置」的编排 Agent 参数。 */
+function createDefaultAgentRequestParams(): StoryAgentRequestParams {
+  return {
+    ctxWorldBookBudget: null,
+    ctxRecentTurns: null,
+    speedTimeoutSeconds: null,
+    speedMaxRetries: null,
+  };
+}
+
+/**
+ * 归一化「意图分类时机」：userSpeech（用户说话）/ orchestration（编排）/ both（双重）。
+ *
+ * 非法值一律回落到默认的「用户说话」，保证编排链路默认不再重复跑 AI 意图分类。
+ */
+export function normalizeIntentAnalysisTiming(input: unknown): StoryIntentAnalysisTiming {
+  const value = String(input || "").trim();
+  if (value === "orchestration") return "orchestration";
+  if (value === "both") return "both";
+  return "userSpeech";
+}
+
+/**
+ * 归一化单个编排 Agent 的「上下文与接口速度」参数组。
+ *
+ * @param input 原始值（可能是 undefined / null / 对象）
+ */
+function normalizeAgentRequestParams(input: unknown): StoryAgentRequestParams {
+  const raw = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
+  return {
+    ctxWorldBookBudget: normalizeIntRange(raw.ctxWorldBookBudget, 0, 200000),
+    ctxRecentTurns: normalizeIntRange(raw.ctxRecentTurns, 1, 50),
+    speedTimeoutSeconds: normalizeIntRange(raw.speedTimeoutSeconds, 0, 600),
+    speedMaxRetries: normalizeMaxRetries(raw.speedMaxRetries),
+  };
+}
+
+/**
+ * ★ 四个编排 Agent 的「极速档 / 均衡档」内置参数。
+ *
+ * 设计原则（对应设计文档「极速/均衡 在加速的同时要保证功能是正常的」）：
+ * - 极速档：上下文裁到最小、失败不重试 → 最快拿到结果；
+ *   失败时走原有的兜底分支（不影响主流程）。
+ * - 均衡档：上下文取中间值，失败仍不重试 → 比极速稳、比原版快。
+ *
+ * ★ 接口超时不是提速手段，只是「模型慢时最多等多久」的防卡死上限：
+ *   超时设短不会让正常请求变快，只会在厂商抖动时把本来能拿到的结果
+ *   直接判成失败（吃兜底）。所以极速档的超时保持宽松（章节判定 / 编排师 20s），
+ *   提速主要来自「上下文裁剪 + 失败不重试」。
+ *
+ * ctxRecentTurns 为 null 表示该 Agent 的程序默认值本身已经是紧的
+ * （例如意图分析只带 1 条用户输入），不需要额外裁剪。
+ */
+const AGENT_PRESET_FAST: Record<OrchestrationAgentKey, StoryAgentRequestParams> = {
+  eventProgress: { ctxWorldBookBudget: 2000, ctxRecentTurns: 3, speedTimeoutSeconds: 10, speedMaxRetries: 0 },
+  intentAnalysis: { ctxWorldBookBudget: 2000, ctxRecentTurns: null, speedTimeoutSeconds: 8, speedMaxRetries: 0 },
+  chapterJudge: { ctxWorldBookBudget: 2000, ctxRecentTurns: 3, speedTimeoutSeconds: 20, speedMaxRetries: 0 },
+  orchestrator: { ctxWorldBookBudget: 800, ctxRecentTurns: 6, speedTimeoutSeconds: 20, speedMaxRetries: 0 },
+};
+
+const AGENT_PRESET_BALANCED: Record<OrchestrationAgentKey, StoryAgentRequestParams> = {
+  eventProgress: { ctxWorldBookBudget: 8000, ctxRecentTurns: 6, speedTimeoutSeconds: 20, speedMaxRetries: 0 },
+  intentAnalysis: { ctxWorldBookBudget: 8000, ctxRecentTurns: null, speedTimeoutSeconds: 15, speedMaxRetries: 0 },
+  chapterJudge: { ctxWorldBookBudget: 8000, ctxRecentTurns: 6, speedTimeoutSeconds: 25, speedMaxRetries: 0 },
+  orchestrator: { ctxWorldBookBudget: 1600, ctxRecentTurns: 10, speedTimeoutSeconds: 30, speedMaxRetries: 0 },
+};
+
+/**
+ * ★ 解析单个编排 Agent 最终生效的「上下文与接口速度」参数。
+ *
+ * 规则：
+ * - unset（不设置）：跟随公共组的「使用公共配置」勾选状态；
+ *   没勾选时全部返回 null（= 沿用程序代码里的原始默认值）。
+ * - fast（极速）：内置极速档 + 用户在该组填的自定义值（自定义值优先）。
+ * - balanced（均衡）：内置均衡档 + 用户在该组填的自定义值（自定义值优先）。
+ * - custom（自定义）：只用用户填的值；没填的项返回 null（沿用程序原始默认值）。
+ */
+export interface ResolvedAgentRequestParams {
+  /** 当前参数模式 */
+  mode: StoryAgentParamMode;
+  /** 世界书注入预算（null = 沿用程序默认） */
+  ctxWorldBookBudget: number | null;
+  /** 带进 prompt 的最近对话条数（null = 沿用程序默认） */
+  ctxRecentTurns: number | null;
+  /** 接口超时秒数（null = 不限制 / 沿用程序默认） */
+  speedTimeoutSeconds: number | null;
+  /** 失败重试次数（null = 沿用调用点原值） */
+  speedMaxRetries: number | null;
+}
+
+export function resolveAgentRequestParams(
+  settings: StoryRuntimeSettings,
+  agent: OrchestrationAgentKey,
+): ResolvedAgentRequestParams {
+  const modeMap: Record<OrchestrationAgentKey, StoryAgentParamMode> = {
+    eventProgress: settings.eventProgressParamMode,
+    intentAnalysis: settings.intentAnalysisParamMode,
+    chapterJudge: settings.chapterJudgeParamMode,
+    orchestrator: settings.orchestratorParamMode,
+  };
+  const customMap: Record<OrchestrationAgentKey, StoryAgentRequestParams> = {
+    eventProgress: settings.eventProgressParams,
+    intentAnalysis: settings.intentAnalysisParams,
+    chapterJudge: settings.chapterJudgeParams,
+    orchestrator: settings.orchestratorParams,
+  };
+  const mode = normalizeAgentParamMode(modeMap[agent]);
+  const custom = customMap[agent] || createDefaultAgentRequestParams();
+  if (mode === "unset") {
+    // 不设置 = 该 Agent 沿用**改动前**的原始设置：
+    // - 世界书预算：只有编排师原本就跟随公共组（见 NarrativeOrchestrator），
+    //   事件进度 / 章节判定 / 意图分析原本用的是全局 GLOBAL 预算，
+    //   这里保持 null，避免用户勾了「使用公共配置」后悄悄改掉这三个 Agent 的行为。
+    // - 最近对话条数 / 重试次数：原本就是各调用点写死的值，保持 null。
+    // - 接口超时：原本由 getPromptAi 按公共组统一注入，这里不覆盖（沿用公共组）。
+    const publicResolved = resolvePublicContextSpeed(settings);
+    return {
+      mode,
+      ctxWorldBookBudget: agent === "orchestrator" ? publicResolved.ctxWorldBookBudget : null,
+      ctxRecentTurns: null,
+      speedTimeoutSeconds: null,
+      speedMaxRetries: null,
+    };
+  }
+  if (mode === "fast" || mode === "balanced") {
+    const preset = mode === "fast" ? AGENT_PRESET_FAST[agent] : AGENT_PRESET_BALANCED[agent];
+    return {
+      mode,
+      ctxWorldBookBudget: custom.ctxWorldBookBudget ?? preset.ctxWorldBookBudget,
+      ctxRecentTurns: custom.ctxRecentTurns ?? preset.ctxRecentTurns,
+      speedTimeoutSeconds: custom.speedTimeoutSeconds ?? preset.speedTimeoutSeconds,
+      speedMaxRetries: custom.speedMaxRetries ?? preset.speedMaxRetries,
+    };
+  }
+  // custom：只用用户填的值；没填的项 null（沿用程序原始默认值）。
+  return {
+    mode,
+    ctxWorldBookBudget: custom.ctxWorldBookBudget,
+    ctxRecentTurns: custom.ctxRecentTurns,
+    speedTimeoutSeconds: custom.speedTimeoutSeconds,
+    speedMaxRetries: custom.speedMaxRetries,
+  };
+}
+
+/**
+ * 合并单个编排 Agent 的「上下文与接口速度」参数组。
+ *
+ * 逐项合并：patch 里没给的项保留 current 的值（而不是整组覆盖），
+ * 这样前端只提交某一组时不会把其它组清空。
+ *
+ * @param current 当前已保存的参数组
+ * @param patch 本次提交的参数组（可能是 undefined / 部分字段）
+ */
+function mergeAgentRequestParams(
+  current: StoryAgentRequestParams,
+  patch: Partial<StoryAgentRequestParams> | undefined,
+): StoryAgentRequestParams {
+  const base = normalizeAgentRequestParams(current);
+  if (!patch || typeof patch !== "object") return base;
+  const raw = patch as Record<string, unknown>;
+  return {
+    ctxWorldBookBudget: raw.ctxWorldBookBudget === undefined
+      ? base.ctxWorldBookBudget
+      : normalizeIntRange(raw.ctxWorldBookBudget, 0, 200000),
+    ctxRecentTurns: raw.ctxRecentTurns === undefined
+      ? base.ctxRecentTurns
+      : normalizeIntRange(raw.ctxRecentTurns, 1, 50),
+    speedTimeoutSeconds: raw.speedTimeoutSeconds === undefined
+      ? base.speedTimeoutSeconds
+      : normalizeIntRange(raw.speedTimeoutSeconds, 0, 600),
+    speedMaxRetries: raw.speedMaxRetries === undefined
+      ? base.speedMaxRetries
+      : normalizeMaxRetries(raw.speedMaxRetries),
+  };
+}
+
 export function parseStoryRuntimeSettingsBlob(input: unknown): StoryRuntimeSettings {
   let parsed: any = {};
   try {
@@ -234,6 +526,18 @@ export function parseStoryRuntimeSettingsBlob(input: unknown): StoryRuntimeSetti
     fastSpeedTimeoutSeconds: normalizeIntRange(settings.fastSpeedTimeoutSeconds, 0, 600),
     fastSpeedChunkSize: normalizeIntRange(settings.fastSpeedChunkSize, 1, 200),
     fastSpeedChunkDelayMs: normalizeIntRange(settings.fastSpeedChunkDelayMs, 0, 2000),
+    eventProgressParamMode: normalizeAgentParamMode(settings.eventProgressParamMode),
+    eventProgressParams: normalizeAgentRequestParams(settings.eventProgressParams),
+    intentAnalysisParamMode: normalizeAgentParamMode(settings.intentAnalysisParamMode),
+    intentAnalysisParams: normalizeAgentRequestParams(settings.intentAnalysisParams),
+    intentAnalysisTiming: normalizeIntentAnalysisTiming(settings.intentAnalysisTiming),
+    chapterJudgeParamMode: normalizeAgentParamMode(settings.chapterJudgeParamMode),
+    chapterJudgeParams: normalizeAgentRequestParams(settings.chapterJudgeParams),
+    orchestratorParamMode: normalizeAgentParamMode(settings.orchestratorParamMode),
+    orchestratorParams: normalizeAgentRequestParams(settings.orchestratorParams),
+    // ★ 静默开关只认真正的布尔值：非布尔（字符串 / 数字等）一律视为 false（不静默），
+    //   避免脏数据把「出错可见」悄悄变成「出错不可见」。
+    silentAgentErrors: settings.silentAgentErrors === true,
   };
 }
 
@@ -325,6 +629,28 @@ export function mergeStoryRuntimeSettingsBlob(input: unknown, patch: Partial<Sto
       patch.fastSpeedChunkDelayMs === undefined ? current.fastSpeedChunkDelayMs : patch.fastSpeedChunkDelayMs,
       0, 2000,
     ),
+    eventProgressParamMode: normalizeAgentParamMode(
+      patch.eventProgressParamMode === undefined ? current.eventProgressParamMode : patch.eventProgressParamMode,
+    ),
+    eventProgressParams: mergeAgentRequestParams(current.eventProgressParams, patch.eventProgressParams),
+    intentAnalysisParamMode: normalizeAgentParamMode(
+      patch.intentAnalysisParamMode === undefined ? current.intentAnalysisParamMode : patch.intentAnalysisParamMode,
+    ),
+    intentAnalysisParams: mergeAgentRequestParams(current.intentAnalysisParams, patch.intentAnalysisParams),
+    intentAnalysisTiming: normalizeIntentAnalysisTiming(
+      patch.intentAnalysisTiming === undefined ? current.intentAnalysisTiming : patch.intentAnalysisTiming,
+    ),
+    chapterJudgeParamMode: normalizeAgentParamMode(
+      patch.chapterJudgeParamMode === undefined ? current.chapterJudgeParamMode : patch.chapterJudgeParamMode,
+    ),
+    chapterJudgeParams: mergeAgentRequestParams(current.chapterJudgeParams, patch.chapterJudgeParams),
+    orchestratorParamMode: normalizeAgentParamMode(
+      patch.orchestratorParamMode === undefined ? current.orchestratorParamMode : patch.orchestratorParamMode,
+    ),
+    orchestratorParams: mergeAgentRequestParams(current.orchestratorParams, patch.orchestratorParams),
+    silentAgentErrors: typeof patch.silentAgentErrors === "boolean"
+      ? patch.silentAgentErrors
+      : current.silentAgentErrors,
   };
   return JSON.stringify(root);
 }
@@ -422,13 +748,29 @@ export function resolveAiContextSpeed(settings: StoryRuntimeSettings): ResolvedA
   };
 }
 
+/**
+ * ★ 运行时配置的短时缓存。
+ *
+ * 一轮编排里四个编排 Agent 都会读一次配置，全读 DB 会多出 4 次查询。
+ * 这里按用户缓存 3 秒：同一轮内多次读取只打一次 DB，
+ * 保存配置时（saveStoryRuntimeSettings）会主动清掉缓存，保证改动立刻生效。
+ */
+const SETTINGS_CACHE_TTL_MS = 3000;
+const settingsCache = new Map<number, { at: number; settings: StoryRuntimeSettings }>();
+
 export async function getStoryRuntimeSettings(userId?: number): Promise<StoryRuntimeSettings> {
   const resolvedUserId = normalizeUserId(userId);
   if (!resolvedUserId) {
     return { ...DEFAULT_STORY_RUNTIME_SETTINGS };
   }
+  const cached = settingsCache.get(resolvedUserId);
+  if (cached && Date.now() - cached.at < SETTINGS_CACHE_TTL_MS) {
+    return cached.settings;
+  }
   const setting = await db("t_setting").where({ userId: resolvedUserId }).select("languageModel").first();
-  return parseStoryRuntimeSettingsBlob(setting?.languageModel) ?? { ...DEFAULT_STORY_RUNTIME_SETTINGS };
+  const settings = parseStoryRuntimeSettingsBlob(setting?.languageModel) ?? { ...DEFAULT_STORY_RUNTIME_SETTINGS };
+  settingsCache.set(resolvedUserId, { at: Date.now(), settings });
+  return settings;
 }
 
 export async function saveStoryRuntimeSettings(
@@ -455,5 +797,7 @@ export async function saveStoryRuntimeSettings(
       projectId: null,
     });
   }
+  // ★ 保存后立刻失效缓存：用户改完设置，下一次编排必须用新值。
+  settingsCache.delete(resolvedUserId);
   return parseStoryRuntimeSettingsBlob(languageModel);
 }

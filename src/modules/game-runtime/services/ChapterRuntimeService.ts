@@ -14,6 +14,14 @@ import { activateChapterEndingCheckState, readNextEventProgressHint } from "@/mo
 import { DebugLogUtil } from "@/utils/debugLogUtil";
 import { z } from "zod";
 import {GLOBAL_WORLD_BOOK_TOKEN_BUDGET} from "@/constants/gobal.const";
+import {
+  applyAgentTimeout,
+  resolveAgentMaxRetries,
+  resolveAgentParams,
+  resolveAgentRecentTurns,
+  resolveAgentWorldBookBudget,
+} from "@/modules/game-runtime/services/agentRuntimeParams";
+import { recordAgentDiagnostic } from "@/modules/game-runtime/services/agentDiagnostics";
 
 export interface EvaluateRuntimeOutcomeInput {
   userId?: number;
@@ -314,6 +322,8 @@ type BuildChapterJudgeInput = {
   eventType?: string;
   recentMessages?: any[];
   runtimeStateSend?: boolean;
+  /** 带进 prompt 的最近对话条数上限（编排请求参数可覆盖；null = 沿用默认 10 条） */
+  recentTurnsLimit?: number | null;
 };
 
 function buildChapterJudgeInputSnapshot({
@@ -324,6 +334,7 @@ function buildChapterJudgeInputSnapshot({
   eventType,
   recentMessages,
   runtimeStateSend = false,
+  recentTurnsLimit = null,
 }: BuildChapterJudgeInput): JsonRecord {
   const chapterProgress =
     typeof state.chapterProgress === "object" && state.chapterProgress !== null
@@ -355,7 +366,7 @@ function buildChapterJudgeInputSnapshot({
 
   const recentDialogue = Array.isArray(recentMessages)
     ? recentMessages
-        .slice(-10)
+        .slice(-(recentTurnsLimit || 10))
         .map((item) => ({
           role: normalizeScalarText(item?.role) || "未知角色",
           role_type: normalizeScalarText(item?.roleType) || "",
@@ -468,6 +479,8 @@ function buildChapterJudgePrompt(input: {
   eventType?: string;
   recentMessages?: any[];
   worldKnowledge?: string;
+  /** 带进 prompt 的最近对话条数上限（编排请求参数可覆盖；null = 沿用默认 10 条） */
+  recentTurnsLimit?: number | null;
 }): string {
   const snapshotText = JSON.stringify(buildChapterJudgeInputSnapshot(input), null, 2);
   return input.worldKnowledge
@@ -593,6 +606,9 @@ async function evaluateChapterOutcomeByAi(input: EvaluateRuntimeOutcomeInput): P
     return fallback;
   }
   const buildStartedAt = Date.now();
+  // ★ 编排请求参数（设置页「模型调整 → 编排请求参数 → 章节判定参数」）。
+  //   默认全部为 null → 完全沿用程序代码里的原始默认值（世界书 GLOBAL 预算 / 最近 10 条对话 / 不重试）。
+  const agentParams = await resolveAgentParams(input.userId, "chapterJudge");
   // ★ 世界书注入：章节判定参考世界设定
   let worldKnowledge = "";
   const wId = Number(input.world?.id || 0);
@@ -604,12 +620,17 @@ async function evaluateChapterOutcomeByAi(input: EvaluateRuntimeOutcomeInput): P
       ].filter(Boolean).join("\n");
       const wbRows = await getGameDb()("t_worldBook").where({ worldId: wId }).select("*");
       const wbEntries = normalizeWorldBookOutput(wbRows);
-      worldKnowledge = buildWorldKnowledgeText(wbEntries, scanText, GLOBAL_WORLD_BOOK_TOKEN_BUDGET, "chapter_outcome_judge");
+      const worldBookBudget = resolveAgentWorldBookBudget(agentParams, GLOBAL_WORLD_BOOK_TOKEN_BUDGET);
+      worldKnowledge = buildWorldKnowledgeText(wbEntries, scanText, worldBookBudget, "chapter_outcome_judge");
     } catch (e) {
       console.warn("[chapter_outcome_judge] 世界书加载失败", e);
     }
   }
-  const userPrompt = buildChapterJudgePrompt({ ...input, worldKnowledge });
+  const userPrompt = buildChapterJudgePrompt({
+    ...input,
+    worldKnowledge,
+    recentTurnsLimit: resolveAgentRecentTurns(agentParams, 10),
+  });
   const buildMs = Date.now() - buildStartedAt;
   let rawText = "";
   let tokenUsage: ChapterJudgeTokenUsage | null = null;
@@ -617,6 +638,8 @@ async function evaluateChapterOutcomeByAi(input: EvaluateRuntimeOutcomeInput): P
   let invokeMs = 0;
   try {
     const modelConfig = await resolveChapterJudgeModel(input.userId);
+    // ★ 编排请求参数：该 Agent 自己的接口超时（未设置时沿用公共组 / 不限时）。
+    applyAgentTimeout(modelConfig as Record<string, unknown>, agentParams);
     requestStage = "invoke_model";
     const invokeStartedAt = Date.now();
     logChapterEndingKeyNode("storyChapterJudgeModel:invoke:start", input.traceMeta, {
@@ -638,7 +661,7 @@ async function evaluateChapterOutcomeByAi(input: EvaluateRuntimeOutcomeInput): P
           { role: "system", content: prompt },
           { role: "user", content: userPrompt },
         ],
-        maxRetries: 0,
+        maxRetries: resolveAgentMaxRetries(agentParams, 0),
       },
       modelConfig as any,
     );
@@ -765,6 +788,8 @@ async function evaluateChapterOutcomeByAi(input: EvaluateRuntimeOutcomeInput): P
       stage: requestStage,
       message: (err as any)?.message || String(err),
     });
+    // ★ 中间 Agent 异常诊断：让用户能看见「章节判定」这一步出问题了。
+    recordAgentDiagnostic("chapterJudge", (err as any)?.message || String(err));
     return fallback;
   }
 }

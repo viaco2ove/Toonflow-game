@@ -7,6 +7,18 @@ import { saveStoryRuntimeSettings } from "@/lib/storyRuntimeSettings";
 const router = express.Router();
 
 /**
+ * 单个编排 Agent 的「上下文与接口速度」参数校验形状。
+ *
+ * 全部字段可传 null（表示"未设置"，沿用程序代码里的原始默认值）。
+ */
+const agentRequestParamsShape = z.object({
+  ctxWorldBookBudget: z.number().min(0).max(200000).nullable().optional(),
+  ctxRecentTurns: z.number().min(1).max(50).nullable().optional(),
+  speedTimeoutSeconds: z.number().min(0).max(600).nullable().optional(),
+  speedMaxRetries: z.number().min(0).max(5).nullable().optional(),
+});
+
+/**
  * 保存故事运行时配置（提示词配置页「模型调整」标签页使用）。
  *
  * 字段：
@@ -40,6 +52,19 @@ export default router.post(
     fastSpeedTimeoutSeconds: z.number().min(0).max(600).nullable().optional(),
     fastSpeedChunkSize: z.number().min(1).max(200).nullable().optional(),
     fastSpeedChunkDelayMs: z.number().min(0).max(2000).nullable().optional(),
+    // ★ 编排请求参数：四个编排 Agent 各自的参数模式与「上下文与接口速度」。
+    eventProgressParamMode: z.enum(["unset", "fast", "balanced", "custom"]).optional(),
+    eventProgressParams: agentRequestParamsShape.optional(),
+    intentAnalysisParamMode: z.enum(["unset", "fast", "balanced", "custom"]).optional(),
+    intentAnalysisParams: agentRequestParamsShape.optional(),
+    // ★ 意图分类时机：userSpeech 用户说话（默认）/ orchestration 编排 / both 双重
+    intentAnalysisTiming: z.enum(["userSpeech", "orchestration", "both"]).optional(),
+    chapterJudgeParamMode: z.enum(["unset", "fast", "balanced", "custom"]).optional(),
+    chapterJudgeParams: agentRequestParamsShape.optional(),
+    orchestratorParamMode: z.enum(["unset", "fast", "balanced", "custom"]).optional(),
+    orchestratorParams: agentRequestParamsShape.optional(),
+    // ★ 中间 agent 异常静默（默认 false = 不静默，出错时前端可见）
+    silentAgentErrors: z.boolean().optional(),
   }),
   async (req, res) => {
     const userId = Number((req as any)?.user?.id || 0);
@@ -66,6 +91,16 @@ export default router.post(
       fastSpeedTimeoutSeconds: req.body.fastSpeedTimeoutSeconds,
       fastSpeedChunkSize: req.body.fastSpeedChunkSize,
       fastSpeedChunkDelayMs: req.body.fastSpeedChunkDelayMs,
+      eventProgressParamMode: req.body.eventProgressParamMode,
+      eventProgressParams: req.body.eventProgressParams,
+      intentAnalysisParamMode: req.body.intentAnalysisParamMode,
+      intentAnalysisParams: req.body.intentAnalysisParams,
+      intentAnalysisTiming: req.body.intentAnalysisTiming,
+      chapterJudgeParamMode: req.body.chapterJudgeParamMode,
+      chapterJudgeParams: req.body.chapterJudgeParams,
+      orchestratorParamMode: req.body.orchestratorParamMode,
+      orchestratorParams: req.body.orchestratorParams,
+      silentAgentErrors: req.body.silentAgentErrors,
     }, userId);
     res.status(200).send(success(result));
   },

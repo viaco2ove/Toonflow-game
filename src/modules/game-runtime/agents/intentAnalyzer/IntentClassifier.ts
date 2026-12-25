@@ -14,6 +14,13 @@ import { z } from "zod";
 import { buildWorldKnowledgeText, normalizeWorldBookOutput } from "@/lib/gameEngine";
 import { parseModelJsonObject } from "@/utils/ai/jsonParserUtils";
 import {GLOBAL_WORLD_BOOK_TOKEN_BUDGET} from "@/constants/gobal.const";
+import {
+  applyAgentTimeout,
+  resolveAgentMaxRetries,
+  resolveAgentParams,
+  resolveAgentWorldBookBudget,
+} from "@/modules/game-runtime/services/agentRuntimeParams";
+import { recordAgentDiagnostic } from "@/modules/game-runtime/services/agentDiagnostics";
 
 // ============================================================================
 // 类型定义
@@ -131,6 +138,12 @@ export async function classifyIntentWithAi(ctx: IntentContext): Promise<IntentRe
       return null;
     }
 
+    // ★ 编排请求参数（设置页「模型调整 → 编排请求参数 → 编排阶段意图分析参数」）。
+    //   默认全部为 null → 完全沿用程序代码里的原始默认值。
+    const agentParams = await resolveAgentParams(ctx.userId, "intentAnalysis");
+    // 该 Agent 自己的接口超时（未设置时沿用公共组 / 不限时）。
+    applyAgentTimeout(modelConfig, agentParams);
+
     const { loadTaskPrompt } = await import("../taskMode/loadTaskPrompt");
     const systemPrompt = await loadTaskPrompt("intent-analyzer", buildSystemPrompt());
     // ★ 世界书注入：scanText = playerMessage + recentMessages
@@ -140,7 +153,8 @@ export async function classifyIntentWithAi(ctx: IntentContext): Promise<IntentRe
         const scanText = [ctx.playerMessage, ...(ctx.recentMessages || []).map((m) => m.content || "")].join("\n");
         const rows = await u.db("t_worldBook").where({ worldId: ctx.worldId }).select("*");
         const entries = normalizeWorldBookOutput(rows);
-        worldKnowledge = buildWorldKnowledgeText(entries, scanText, GLOBAL_WORLD_BOOK_TOKEN_BUDGET, "intent_classifier");
+        const worldBookBudget = resolveAgentWorldBookBudget(agentParams, GLOBAL_WORLD_BOOK_TOKEN_BUDGET);
+        worldKnowledge = buildWorldKnowledgeText(entries, scanText, worldBookBudget, "intent_classifier");
       } catch (e) {
         console.warn("[intent_classifier] 世界书加载失败", e);
       }
@@ -186,6 +200,11 @@ export async function classifyIntentWithAi(ctx: IntentContext): Promise<IntentRe
             reasoning: z.string(),
             params: z.record(z.string(), z.unknown()),
           },
+          // ★ 编排请求参数：失败重试次数。
+          //   这里原本没传 maxRetries，AI SDK 会默认重试 2 次（共 3 次请求），
+          //   厂商不可用（402 余额不足 / 连接失败）时会白等十几秒。
+          //   默认参数为 null 时保持原样；用户在设置里配了值则以用户值为准。
+          maxRetries: resolveAgentMaxRetries(agentParams, 2),
         },
         modelConfig,
       ) as any;
@@ -259,6 +278,8 @@ export async function classifyIntentWithAi(ctx: IntentContext): Promise<IntentRe
     return null;
   } catch (err) {
     console.warn("[story:intent:analysis:stats] status=exception error=" + (err as any)?.message);
+    // ★ 中间 Agent 异常诊断：让用户能看见「编排阶段意图分析」这一步出问题了。
+    recordAgentDiagnostic("intentAnalysis", (err as any)?.message || String(err));
     return null;
   }
 }

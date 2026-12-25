@@ -23,6 +23,7 @@ import { applyFieldSurvivalWriteback } from "@/lib/pluginWriteback";
 import { removePluginData } from "@/lib/plugins/PluginSessionDataService";
 import { abandonActiveFreeChapterTaskEvent, createTaskFromUserRequest } from "@/modules/game-runtime/services/FreeChapterTaskService";
 import { analyzeIntent, analyzeIntentWithAiFallback, type IntentResult } from "@/modules/game-runtime/agents/intentAnalyzer";
+import { resolveIntentAnalysisTiming } from "@/modules/game-runtime/services/agentRuntimeParams";
 import {GLOBAL_WORLD_BOOK_TOKEN_BUDGET} from "@/constants/gobal.const";
 // 任务模式 Agent 由 SessionService.orchestrateSessionTurn / streamlines 调用，
 // 本文件只需导出 readActiveTaskStateFromState、collectNpcListForTask 给上层使用。
@@ -6502,6 +6503,15 @@ export async function handleMiniGameTurn(input: MiniGameControllerInput): Promis
       });
       // 跳过 AI 分类，继续走原有链路（game_action / normal_dialog 分支）
     } else {
+      // ★ 意图分类时机（默认 userSpeech=用户说话）：用户说话阶段照常跑 AI 分类；
+      //   只有时机为「编排」时才跳过（交给编排链路统一分类）。
+      const intentTiming = await resolveIntentAnalysisTiming(input.userId);
+      if (intentTiming === "orchestration") {
+        console.log("[story:intent:analysis] 跳过 AI 分类（意图分类时机=编排，交给编排阶段分类）", {
+          userId: input.userId,
+          messagePreview: String(input.playerMessage || "").slice(0, 60),
+        });
+      } else {
     console.log("[story:intent:analysis] 进入 AI 分类通道", {
       userId: input.userId,
       messagePreview: String(input.playerMessage || "").slice(0, 60),
@@ -6558,6 +6568,7 @@ export async function handleMiniGameTurn(input: MiniGameControllerInput): Promis
     }
 
     // game_action / normal_dialog：继续走原有链路
+    } // end else（意图分类时机允许用户说话阶段才跑 AI 分类）
     } // end else (非快路径走 AI 分类)
   } else {
     console.log("[story:intent:analysis] 跳过 AI 分类（任务/小游戏激活中，由小游戏内部消化用户输入）", {

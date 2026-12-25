@@ -6,6 +6,10 @@ import {
   addSessionMessage,
   isSessionServiceError,
 } from "@/modules/game-runtime/services/SessionService";
+import {
+  resolveAgentWarnings,
+  runWithAgentDiagnostics,
+} from "@/modules/game-runtime/services/agentDiagnostics";
 import u from "@/utils";
 
 const router = express.Router();
@@ -36,7 +40,10 @@ export default router.post(
   }),
   async (req, res) => {
     try {
-      const result = await addSessionMessage({
+      // ★ 中间 Agent 异常诊断：
+      //   意图分析（以及小游戏链上的事件进度判定）跑在这条链上，
+      //   同样要按「中间 agent 异常静默」开关决定要不要透出给前端。
+      const { result, diagnostics } = await runWithAgentDiagnostics(() => addSessionMessage({
         sessionId: req.body.sessionId,
         roleType: req.body.roleType,
         role: req.body.role,
@@ -46,7 +53,11 @@ export default router.post(
         attrChanges: req.body.attrChanges,
         saveSnapshot: req.body.saveSnapshot,
         orchestrate: req.body.orchestrate,
-      });
+      }));
+      const agentWarnings = await resolveAgentWarnings(diagnostics, Number((req as any)?.user?.id || 0));
+      if (agentWarnings.length) {
+        (result as unknown as Record<string, unknown>).agentWarnings = agentWarnings;
+      }
       res.status(200).send(success(result));
     } catch (err) {
       if (isSessionServiceError(err)) {

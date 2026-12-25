@@ -53,6 +53,10 @@ import {
   resolveDebugResponseChapterMeta,
   sendDebugSuccess,
 } from "../orchestrationResponseShared";
+import {
+  runWithAgentDiagnostics,
+  resolveAgentWarnings,
+} from "@/modules/game-runtime/services/agentDiagnostics";
 import u from "@/utils";
 import { DebugLogUtil } from "@/utils/debugLogUtil";
 
@@ -835,7 +839,11 @@ async function handleDebugOrchestrationRequest(req: express.Request, res: expres
     // ★ 插嘴：前端持有的插嘴状态随编排请求携带（用户发言后由前端清除），
     //   后端在本轮编排前直接置强制标记，安排编排师交还用户发言权。
     const interruptSpeech = req.body?.interruptSpeech === true;
-    const result = await orchestrateSessionTurn(sessionId, { interruptSpeech });
+    // ★ 中间 Agent 异常诊断：把「事件进度 / 编排阶段意图分析 / 章节判定 / 编排师」
+    //   这四个中间环节的失败原因收集起来，随响应返回给前端。
+    const { result, diagnostics } = await runWithAgentDiagnostics(
+      () => orchestrateSessionTurn(sessionId, { interruptSpeech }),
+    );
     if (DebugLogUtil.isDebugLogEnabled()) {
       console.log("[orchestration/index.ts] orchestrateSessionTurn 返回 result:", JSON.stringify({
         hasPlan: !!result.plan,
@@ -846,6 +854,8 @@ async function handleDebugOrchestrationRequest(req: express.Request, res: expres
       }));
     }
     // data 里只保留 role/roleType/motive；code/message 由标准响应信封承载。
+    // ★ 例外：agentWarnings —— 中间 Agent（事件进度 / 编排阶段意图分析 / 章节判定 / 编排师）
+    //   的异常提示；只有用户没勾「中间 agent 异常静默」且确实有异常时才带上。
     // ★ 编排失败：后端返回 HTTP 500 + message=orchestration_failed，前端据此显示"编排错误"重试按钮。
     //   注意：activatedWorldBook 等编排过程数据不走本接口（保持最小响应），
     //   改由编排时写入 state，/game/storyInfo 读取返回。
@@ -855,6 +865,11 @@ async function handleDebugOrchestrationRequest(req: express.Request, res: expres
       return res.status(500).send(success(null, orchestrationError));
     }
     const responseData = buildMinimalOrchestrationResponse(result.plan || null);
+    // ★ 中间 Agent 异常提示：只有「没勾静默」且确实有异常时才带出来。
+    const agentWarnings = await resolveAgentWarnings(diagnostics, Number((req as any)?.user?.id || 0));
+    if (agentWarnings.length) {
+      (responseData as Record<string, unknown>).agentWarnings = agentWarnings;
+    }
     if (DebugLogUtil.isDebugLogEnabled()) {
       console.log("[orchestration/index.ts] buildMinimalOrchestrationResponse 返回:", JSON.stringify(responseData));
     }
@@ -983,7 +998,9 @@ export default router.post(
       DebugLogUtil.log("story:orchestrator:runtime", "start ：", startTime);
       // 路由本体只保留异常收口，真正的调试流程交给拆分后的主分发函数。
       const result = await handleDebugOrchestrationRequest(req, res);
-      DebugLogUtil.log("story:orchestrator:runtime", "ended result：",JSON.stringify(result));
+      // ★ result 是 Express res 对象（含循环引用），JSON.stringify 必抛错，
+      //   会把成功请求误标成 ended err ms —— 这里只记录响应状态码即可。
+      DebugLogUtil.log("story:orchestrator:runtime", "ended result status：", res.statusCode);
       DebugLogUtil.log("story:orchestrator:runtime", "ended ms：", Date.now() - startTime);
       return result;
     } catch (err) {
