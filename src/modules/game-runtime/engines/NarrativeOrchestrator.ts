@@ -1379,11 +1379,31 @@ function buildPromptSafeEventSummary(input: {
   currentPhaseLabel: string;
   chapterDirective: string;
   limit: number;
+  /**
+   * ★ 摘要为空时的兜底内容：当前 stage 的正文（`stage.targetSummary`），取不到时用阶段目标。
+   *
+   * 为什么需要这个入参：
+   * 事件进度检测把当前事件标成 `completed` 后，`getNotCompletedCurrentEvent` 会按设计清空事件摘要
+   * （防止 AI 把 eventIndex 错误写回 1）。原逻辑此时退回「整章剧本正文」且**不做截断**，
+   * 实测 2265 字，并且 `goal` 会再复制一份 → summary + goal 合计 4530 字，占编排师 user 的 41.5%。
+   * 而此刻模型真正需要的只是「这一步走到哪了」，整章正文既冗余又容易把模型带回已演完的剧情。
+   * 所以空值一律只回退到「这一步在做什么」，**绝不回退整章正文**。
+   */
+  fallbackSummary?: string;
 }): string {
   const rawSummary = normalizeScalarText(input.currentEventSummary);
   if (!rawSummary) {
-    const fallbackSummary = summarizeDirectiveLikeTextFull(input.chapterDirective);
-    return fallbackSummary || normalizeScalarText(input.currentPhaseLabel) || "当前事件未命名";
+    const stageSource = normalizeScalarText(input.fallbackSummary);
+    if (stageSource) {
+      // stage 正文本身就是「这一步」的完整内容，按原文保留（实测 264 字），
+      // 只在极端多行时按每行约 80 字兜住上限，避免单个 step 撑爆提示词。
+      const stageLineCount = stageSource.split("\n").length;
+      const stageSummary = summarizeDirectiveLikeTextFull(stageSource);
+      if (stageSummary) {
+        return shortText(stageSummary, Math.max(600, stageLineCount * 80));
+      }
+    }
+    return normalizeScalarText(input.currentPhaseLabel) || "当前事件未命名";
   }
   // 多行旁白/角色台词场景需要更多空间，防止 AI 把多行合并成一条。
   // 包含 `@角色：` 格式的行说明有明确的说话者序列，需要完整保留给模型。
@@ -1441,14 +1461,23 @@ function buildPromptSafePhaseGoal(input: {
   currentEventSummary: string;
   chapterDirective: string;
   limit: number;
+  /** 与 buildPromptSafeEventSummary 同一份兜底内容（当前 stage 正文）。 */
+  fallbackSummary?: string;
 }): string {
+  const phaseLabel = normalizeScalarText(input.currentPhaseLabel);
+  // ★ 事件摘要为空（事件已完成 / 状态被清空）时，goal 只留阶段名。
+  // 原因：此时阶段目标本身已无从判断，而原逻辑会把「整章正文」再灌进 goal 一份 ——
+  // 与 summary 完全重复，实测各占 2265 字。只留阶段名既不失信息，也和极速/均衡档的 goal 形态一致。
+  if (!normalizeScalarText(input.currentEventSummary)) {
+    return phaseLabel || "当前事件未命名";
+  }
   const summary = buildPromptSafeEventSummary({
     currentEventSummary: input.currentEventSummary,
     currentPhaseLabel: input.currentPhaseLabel,
     chapterDirective: input.chapterDirective,
     limit: input.limit,
+    fallbackSummary: input.fallbackSummary,
   });
-  const phaseLabel = normalizeScalarText(input.currentPhaseLabel);
   if (phaseLabel && summary && !summary.includes(phaseLabel)) {
     return `${phaseLabel}：${summary}`;
   }
@@ -4411,6 +4440,15 @@ function buildOrchestratorPromptPayload(input: {
   //   因此也不会误触发本分支。
   // ★ 编排师均衡档（B2）：同一个 guard，换成「分段章节视图」。
   //   两者互斥（eventSummaryAsStageSeq 只有极速档传、eventSummarySegmented 只有均衡档传）。
+  // ★ 当前 stage：既用于 payload.curr_stage，也用于「事件摘要为空」时的兜底内容。
+  //   必须放在 promptEventSummary 之前算，原实现放在函数尾部，导致空摘要时拿不到 stage 只能退回整章正文。
+  const chapterProgressState = readChapterProgressState(input.state);
+  const currentStageIndexForPrompt = chapterProgressState?.stageIndex ?? 0;
+  const currentStageForPrompt = input.currentPhase?.stages?.[currentStageIndexForPrompt] ?? null;
+  // 兜底优先级：当前 stage 正文 → 当前 phase 目标 → 空（由 buildPromptSafeEventSummary 再退到阶段名）。
+  const stageFallbackSummary = normalizeScalarText(currentStageForPrompt?.targetSummary)
+    || normalizeScalarText(input.currentPhase?.targetSummary);
+
   const summaryIsEmpty = !normalizeScalarText(effectiveCurrentEventSummary);
   const fastStageSeqSummary = (input.eventSummaryAsStageSeq && summaryIsEmpty)
     ? buildFastStageSequenceSummary({
@@ -4431,6 +4469,8 @@ function buildOrchestratorPromptPayload(input: {
     currentPhaseLabel: effectiveCurrentPhaseLabel,
     chapterDirective: input.currentChapter.directive,
     limit: input.compactMode ? 72 : 96,
+    // ★ 空摘要兜底：只给当前这一步，不再退回整章正文。
+    fallbackSummary: stageFallbackSummary,
   });
   const promptEventFacts = buildPromptSafeEventFacts({
     currentEventFacts: effectiveCurrentEventFacts,
@@ -4486,6 +4526,8 @@ function buildOrchestratorPromptPayload(input: {
           currentEventSummary: effectiveCurrentEventSummary,
           chapterDirective: input.currentChapter.directive,
           limit: input.compactMode ? 72 : 96,
+          // ★ 空摘要时该函数只返回阶段名，fallbackSummary 传下去保证两条路径口径一致。
+          fallbackSummary: stageFallbackSummary,
         }),
 
     // 当前事件是编排师最重要的上下文，所以先塞完整结构，再用下方两行覆盖成“安全摘要版”。
@@ -4533,15 +4575,13 @@ function buildOrchestratorPromptPayload(input: {
   };
 
   // 计算当前阶段信息，用于事件进度检测器
-  const chapterProgress = readChapterProgressState(input.state);
-  const currentStageIndex = chapterProgress?.stageIndex ?? 0;
-  const currentStage = input.currentPhase?.stages?.[currentStageIndex] ?? null;
-  payload.currentStage = currentStage
+  // 复用上方已算好的 chapterProgressState / currentStageForPrompt，避免同一份状态被读两次。
+  payload.currentStage = currentStageForPrompt
     ? {
-        index: currentStageIndex,
-        label: currentStage.label,
-        kind: currentStage.kind,
-        summary: currentStage.targetSummary,
+        index: currentStageIndexForPrompt,
+        label: currentStageForPrompt.label,
+        kind: currentStageForPrompt.kind,
+        summary: currentStageForPrompt.targetSummary,
       }
     : null;
 
@@ -4970,11 +5010,18 @@ export async function runStorySpeakerContent(input: {
   const speakerMotiveLimit = useFastSpeakerPrompt ? 64 : (compactMode ? 80 : 120);
   const speakerStoryStateLimit = compactMode ? 160 : 260;
   const speakerNextEventFactsLimit = compactMode ? 2 : 3;
+  // 获取当前阶段信息，用于角色发言器提示词
+  // ★ 提到 promptEventSummary 之前算：空摘要兜底需要当前 stage 正文，否则只能退回整章正文（2265 字）。
+  const chapterProgress = readChapterProgressState(input.state);
+  const chapterStageIndex = chapterProgress?.stageIndex ?? 0;
+  const currentStage = currentPhase?.stages?.[chapterStageIndex] ?? null;
   const promptEventSummary = buildPromptSafeEventSummary({
     currentEventSummary: currentEvent.eventSummary,
     currentPhaseLabel: normalizeScalarText(currentPhase?.label),
     chapterDirective: currentChapter.directive,
     limit: speakerSummaryLimit,
+    fallbackSummary: normalizeScalarText(currentStage?.targetSummary)
+      || normalizeScalarText(currentPhase?.targetSummary),
   });
   const promptEventFacts = buildPromptSafeEventFacts({
     currentEventFacts: currentEvent.eventFacts,
@@ -4984,10 +5031,6 @@ export async function runStorySpeakerContent(input: {
   // 当前事件已经完成时，角色发言器应该面向下一事件继续生成，而不是围绕已完成事件原地打转。
   // 这里复用事件进度检测同一份”下一事件提示”，让角色发言器和事件进度检测看到一致的阶段边界。
   const nextEventHint = readNextEventProgressHint(input.chapter, input.state);
-  // 获取当前阶段信息，用于角色发言器提示词
-  const chapterProgress = readChapterProgressState(input.state);
-  const chapterStageIndex = chapterProgress?.stageIndex ?? 0;
-  const currentStage = currentPhase?.stages?.[chapterStageIndex] ?? null;
   let nextEventFlowType: "chapter_ending_check" | "chapter_content" | undefined;
   if (nextEventHint) {
     nextEventFlowType = resolveNextEventFlowType(nextEventHint.kind);
