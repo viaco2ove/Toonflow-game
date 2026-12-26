@@ -5,6 +5,7 @@ import {
   getGameDb,
   isFreeChapterRuntimeMode,
   JsonRecord, parseJsonSafe,
+  normalizeChapterRuntimeOutline,
   normalizeWorldBookOutput,
   readChapterProgressState,
   readPhaseAwareRuntimeCurrentEventDigestState,
@@ -22,6 +23,7 @@ import {
   resolveAgentWorldBookBudget,
 } from "@/modules/game-runtime/services/agentRuntimeParams";
 import { recordAgentDiagnostic } from "@/modules/game-runtime/services/agentDiagnostics";
+import type { AgentRecentScope, StoryAgentParamMode } from "@/lib/storyRuntimeSettings";
 
 export interface EvaluateRuntimeOutcomeInput {
   userId?: number;
@@ -314,6 +316,164 @@ function shortText(input: unknown, limit = 160): string {
   return text.length > limit ? `${text.slice(0, limit)}...` : text;
 }
 
+/**
+ * 章节正文里的一级小节标题（`## xxx`），用于按阶段切片。
+ *
+ * ★ 必须与 gameEngine.extractRuntimeSections 用的 h2 正则保持一致
+ *   （`gameEngine.ts:460` 的 `/^##(?!#)\s*(.+)$/gm`），
+ *   否则「phase 怎么生成」和「正文怎么切」会各算一套，切出来的段落和 phase 对不上。
+ *   `(?!#)` 用来排除 `###`；`\s*` 允许 `##标题` 这种无空格写法。
+ */
+const CHAPTER_SECTION_HEADING_RE = /^##(?!#)\s*(.+)$/;
+
+/**
+ * 按 stage 边界取对话时，最多带多少条台词（极速档的硬上限）。
+ *
+ * 为什么要有硬上限：stage 切片是"当前这一步的全部台词 + 2 条衔接"，
+ * 正常一步只有 2~4 条；但老数据可能没有 eventIndex/stageIndex，
+ * 那时所有条目会落在同一个 key 上，理论上会把整个章节的对话全塞进来。
+ * 这里用一个绝对上限兜住，宁可少给也不让 prompt 失控。
+ */
+const STAGE_SCOPE_MAX_MESSAGES = 12;
+
+/** 当前阶段在章节正文里的位置。 */
+type CurrentPhaseLocation = {
+  /** 当前阶段在 phases 里的下标（0 起） */
+  index: number;
+  /** 阶段总数 */
+  total: number;
+  /** 当前阶段标题 */
+  label: string;
+  /** 当前阶段正文起始行（含 `## 标题` 行） */
+  startLine: number;
+  /** 当前阶段正文结束行（不含，即下一个同级标题所在行） */
+  endLine: number;
+  /** 已经走过的阶段标题，按原顺序 */
+  prevLabels: string[];
+};
+
+/**
+ * 定位「当前阶段」在章节正文里的位置（不改动正文）。
+ *
+ * 极速档用它切正文，均衡档只用它拿 index/total/label 做指针标注。
+ *
+ * 实现约定（都是为了让它在拿不准时退回全文而不是判错）：
+ * - phase 的权威锚点沿用 state.chapterProgress.phaseId，与
+ *   readPhaseAwareRuntimeCurrentEventDigestState 用的是同一个来源；
+ * - 切分直接用 phase.label 匹配正文里的 `## 标题` 行，不另写一套 slug 规则，
+ *   避免和 gameEngine 的 heading 归一化逻辑漂移；
+ * - 任何一步对不上（没有 outline / 没有 phaseId / 正文里找不到该标题）都返回 null，
+ *   由调用方回退整章正文。
+ *
+ * @param chapter 章节数据（含 content 与 runtimeOutline）
+ * @param state 运行态
+ * @returns 定位结果；无法安全定位时返回 null
+ */
+function locateCurrentPhase(chapter: any, state: JsonRecord): CurrentPhaseLocation | null {
+  const content = normalizeScalarText(chapter?.content);
+  if (!content) return null;
+
+  const phases = normalizeChapterRuntimeOutline(chapter?.runtimeOutline).phases;
+  if (!phases.length) return null;
+
+  const { phaseId } = readChapterProgressState(state);
+  const phaseIndex = phaseId ? phases.findIndex((item) => item.id === phaseId) : -1;
+  if (phaseIndex < 0) return null;
+
+  const label = normalizeScalarText(phases[phaseIndex]?.label);
+  if (!label) return null;
+
+  // 逐行扫描：先定位当前阶段的 `## 标题`，再定位下一个同级标题作为右边界。
+  const lines = content.split(/\r?\n/);
+  let start = -1;
+  let end = lines.length;
+  for (let i = 0; i < lines.length; i += 1) {
+    const matched = CHAPTER_SECTION_HEADING_RE.exec(lines[i]);
+    if (!matched) continue;
+    if (start < 0) {
+      if (matched[1].trim() === label) start = i;
+      continue;
+    }
+    end = i;
+    break;
+  }
+  if (start < 0) return null;
+
+  return {
+    index: phaseIndex,
+    total: phases.length,
+    label,
+    startLine: start,
+    endLine: end,
+    prevLabels: phases
+      .slice(0, phaseIndex)
+      .map((item) => normalizeScalarText(item.label))
+      .filter(Boolean),
+  };
+}
+
+/** 章节正文切片结果。 */
+type ChapterContentSlice = {
+  /** 当前阶段正文（含该阶段的 `## 标题` 行） */
+  content: string;
+  /** 已经走过的阶段标题，按原顺序 */
+  prevLabels: string[];
+};
+
+/**
+ * 从章节正文里切出「当前 phase」那一段正文（仅极速档使用）。
+ *
+ * 为什么需要：
+ * 实测三档抓包里 chapter.content 恒为 2388 字，占极速档 user 消息的 58%，
+ * 且极速档完全没碰它 —— 也就是说极速档省的 2900 字 100% 来自砍对话条数，
+ * 砍的正是「发生了什么」。而判章这一刻真正要判的，只是当前阶段有没有达成结束条件，
+ * 前面已完成的阶段只需知道"走过哪儿"，用一串标题就够。
+ *
+ * @param chapter 章节数据（含 content 与 runtimeOutline）
+ * @param state 运行态
+ * @returns 切片结果；无法安全切片时返回 null
+ */
+export function sliceChapterContentByCurrentPhase(chapter: any, state: JsonRecord): ChapterContentSlice | null {
+  const location = locateCurrentPhase(chapter, state);
+  if (!location) return null;
+  const lines = normalizeScalarText(chapter?.content).split(/\r?\n/);
+  return {
+    content: lines.slice(location.startLine, location.endLine).join("\n").trim(),
+    prevLabels: location.prevLabels,
+  };
+}
+
+/**
+ * 按 stage 边界截取最近对话。
+ *
+ * 为什么要按 stage 而不是按条数：
+ * 极速档原来固定取 3 条（AGENT_PRESET_FAST.chapterJudge.ctxRecentTurns = 3）。
+ * 一个 stage 里往往有三四个角色轮流说话，3 条只够看到最后一个人的台词，
+ * "用户上一步说了什么""谁先挑的头"全被切掉，判定自然不准。
+ * 按 stage 切则保证「当前这一步的完整对话」都在，且不会把更早的阶段拖进来。
+ *
+ * 规则：取最后一条所属 (eventIndex, stageIndex) 的全部台词，再往前补 2 条做衔接，
+ * 最后按硬上限 STAGE_SCOPE_MAX_MESSAGES 收敛。
+ *
+ * ★ 仅极速档使用。均衡档不走这里 —— 实测在「上下限相等」时按 stage 取值恒等于
+ *   「取最后 N 条」，对均衡档是无效改动。
+ *
+ * @param messages 原始最近对话（含 eventIndex / stageIndex 标记）
+ * @returns 截取后的对话数组；入参为空时返回空数组
+ */
+export function sliceRecentMessagesByStage(messages: any[]): any[] {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  // 用 "事件序号#阶段序号" 组合成 stage 标识；两者都缺失时归为同一个 key。
+  const stageKey = (item: any) => `${item?.eventIndex ?? ""}#${item?.stageIndex ?? ""}`;
+  const lastKey = stageKey(messages[messages.length - 1]);
+  // 从尾部往前找到与最后一条同 stage 的最早位置。
+  let start = messages.length - 1;
+  while (start > 0 && stageKey(messages[start - 1]) === lastKey) start -= 1;
+  // 再往前补 2 条，保证"上一句"在场。
+  const from = Math.max(0, start - 2);
+  return messages.slice(from).slice(-STAGE_SCOPE_MAX_MESSAGES);
+}
+
 type BuildChapterJudgeInput = {
   chapter: any;
   state: JsonRecord;
@@ -324,6 +484,29 @@ type BuildChapterJudgeInput = {
   runtimeStateSend?: boolean;
   /** 带进 prompt 的最近对话条数上限（编排请求参数可覆盖；null = 沿用默认 10 条） */
   recentTurnsLimit?: number | null;
+  /**
+   * 章节正文的取法。
+   * - full：整章正文（默认，不设置 / 自定义两档恒为此值）；
+   * - current_phase：只取当前阶段正文 + 已完成阶段标题（仅极速档）。
+   */
+  chapterScope?: "full" | "current_phase";
+  /**
+   * 最近对话的取法。
+   * - turns：按 recentTurnsLimit 取条数（默认；不设置 / 均衡 / 自定义三档）；
+   * - stage：按 stage 边界取（仅极速档，见 sliceRecentMessagesByStage）。
+   */
+  recentScope?: AgentRecentScope;
+  /**
+   * 是否对 current_event.facts 做去重（剔除已出现在 occurred_facts 的条目）。
+   * 极速档 / 均衡档开启；不设置 / 自定义两档保持原样（不去重、不限条数）。
+   */
+  factDedup?: boolean;
+  /**
+   * 是否在 chapter 上附加 current_phase 指针（不改动正文）。
+   * 仅均衡档开启：整章正文一字不改，只告诉模型"现在在第几阶段"，
+   * 省掉它自己在 2388 字里定位的推理。
+   */
+  phasePointer?: boolean;
 };
 
 function buildChapterJudgeInputSnapshot({
@@ -335,6 +518,10 @@ function buildChapterJudgeInputSnapshot({
   recentMessages,
   runtimeStateSend = false,
   recentTurnsLimit = null,
+  chapterScope = "full",
+  recentScope = "turns",
+  factDedup = false,
+  phasePointer = false,
 }: BuildChapterJudgeInput): JsonRecord {
   const chapterProgress =
     typeof state.chapterProgress === "object" && state.chapterProgress !== null
@@ -364,22 +551,28 @@ function buildChapterJudgeInputSnapshot({
     eventStatus: normalizeScalarText(currentEvent.eventStatus) || "idle",
   });
 
-  const recentDialogue = Array.isArray(recentMessages)
-    ? recentMessages
-        .slice(-(recentTurnsLimit || 10))
-        .map((item) => ({
-          role: normalizeScalarText(item?.role) || "未知角色",
-          role_type: normalizeScalarText(item?.roleType) || "",
-          event_type: normalizeScalarText(item?.eventType) || "",
-          content: shortText(item?.content, 160) || "",
-          // 补充事件进度标记，帮助AI判断台词归属
-          event_index: item?.eventIndex ?? null,
-          stage_index: item?.stageIndex ?? null,
-          role_num_speech_curr_event: Number(item?.roleNumSpeechCurrEvent || 0),
-          role_num_speech_curr_stage: Number(item?.roleNumSpeechCurrStage || 0),
-        }))
-        .filter((item) => item.content)
-    : [];
+  // 取哪些对话：
+  // - stage（仅极速档）：按 stage 边界取，硬上限 12 条，不看 recentTurnsLimit
+  //   —— 那个数字表达的是"按条数"，与 stage 边界是两套语义，混用会自我抵消；
+  // - turns（其余三档）：按条数取，与改动前完全一致。
+  const dialogueSource = (() => {
+    if (!Array.isArray(recentMessages)) return [];
+    if (recentScope === "stage") return sliceRecentMessagesByStage(recentMessages);
+    return recentMessages.slice(-(recentTurnsLimit || 10));
+  })();
+  const recentDialogue = dialogueSource
+    .map((item) => ({
+      role: normalizeScalarText(item?.role) || "未知角色",
+      role_type: normalizeScalarText(item?.roleType) || "",
+      event_type: normalizeScalarText(item?.eventType) || "",
+      content: shortText(item?.content, 160) || "",
+      // 补充事件进度标记，帮助AI判断台词归属
+      event_index: item?.eventIndex ?? null,
+      stage_index: item?.stageIndex ?? null,
+      role_num_speech_curr_event: Number(item?.roleNumSpeechCurrEvent || 0),
+      role_num_speech_curr_stage: Number(item?.roleNumSpeechCurrStage || 0),
+    }))
+    .filter((item) => item.content);
 
   // 获取故事全局背景：优先 world.settings.globalBackground（前端"全局背景"长描述），
   // world 可能是原始数据库行（settings 是字符串）或已解析对象，intro 是兜底
@@ -392,8 +585,19 @@ function buildChapterJudgeInputSnapshot({
     || state?.globalBackground
     || ""
   );
-  // 获取章节内容
-  const chapterContent = normalizeScalarText(chapter?.content || "");
+  // 获取章节内容。
+  // - full：整章正文（不设置 / 均衡 / 自定义三档走这条）；
+  // - current_phase：只取当前阶段正文，另附已完成阶段标题（仅极速档）；
+  //   切片失败时自动回退整章正文，不会让 prompt 缺内容。
+  const chapterContentSlice = chapterScope === "current_phase"
+    ? sliceChapterContentByCurrentPhase(chapter, state)
+    : null;
+  const chapterContent = chapterContentSlice
+    ? chapterContentSlice.content
+    : normalizeScalarText(chapter?.content || "");
+  // ★ 均衡档：正文一字不改，只定位"现在在第几阶段"，省掉模型自己在整章里找的推理。
+  //   定位失败就不加这个字段（回退到改动前的快照结构）。
+  const currentPhasePointer = phasePointer ? locateCurrentPhase(chapter, state) : null;
 
   // 读取下一个事件信息
   const nextEventHint = readNextEventProgressHint(chapter, state);
@@ -425,12 +629,38 @@ function buildChapterJudgeInputSnapshot({
   DebugLogUtil.log("story:memory:runtime", `buildChapterJudgeInputSnapshot worldGlobalBackground=${worldGlobalBackground} nextEvent=${nextEventInfo ? JSON.stringify({ index: nextEventInfo.index, label: nextEventInfo.label }) : "null"}`);
   DebugLogUtil.log("story:chapter_ending_check:debug", `recentDialogue (${recentDialogue.length}条): ${JSON.stringify(recentDialogue)}`);
   return {
-    chapter: {
-      title: normalizeScalarText(chapter?.title) || "未命名章节",
-      completion_condition: (chapter as any)?.completionCondition ?? null,
-      ending_rules: endingRules,
-      content: chapterContent,
-    },
+    // ★ 三种形态，字段顺序各自固定：
+    //   - 极速档切片成功：带 content_scope / prev_phases，明确告诉模型"这是当前阶段，不是整章"；
+    //   - 均衡档：整章正文一字不改，只加 current_phase 指针（index 从 1 起，便于阅读）；
+    //   - 其余两档：保持改动前的原字段与原顺序（title → completion_condition → ending_rules → content）。
+    chapter: chapterContentSlice
+      ? {
+          title: normalizeScalarText(chapter?.title) || "未命名章节",
+          completion_condition: (chapter as any)?.completionCondition ?? null,
+          ending_rules: endingRules,
+          content_scope: "current_phase",
+          prev_phases: chapterContentSlice.prevLabels,
+          content: chapterContent,
+        }
+      : currentPhasePointer
+      ? {
+          title: normalizeScalarText(chapter?.title) || "未命名章节",
+          completion_condition: (chapter as any)?.completionCondition ?? null,
+          ending_rules: endingRules,
+          current_phase: {
+            // index 从 1 起：与正文里 `##` 小节的出现顺序一致，模型读起来不用做减一
+            index: currentPhasePointer.index + 1,
+            total: currentPhasePointer.total,
+            label: currentPhasePointer.label,
+          },
+          content: chapterContent,
+        }
+      : {
+          title: normalizeScalarText(chapter?.title) || "未命名章节",
+          completion_condition: (chapter as any)?.completionCondition ?? null,
+          ending_rules: endingRules,
+          content: chapterContent,
+        },
     // ★ 事件链 v2：已发生事实（最多 3 条）。
     occurred_facts: occurredFacts,
     world_intro: w.intro,
@@ -447,11 +677,26 @@ function buildChapterJudgeInputSnapshot({
       summary: shouldSuppressGuideEvent
         ? "自由行动中，等待承接用户的新动作。"
         : shortText(currentEvent.eventSummary, 120) || "",
+      // ★ 事实去重（极速档 / 均衡档）：**只剔除已经在 occurred_facts 里出现过的条目，其余原样保留**。
+      //   早期版本这里直接写成 occurredFacts（只有 3 条、每条截 60 字），
+      //   实测会把 eventFacts 里第 4~10 条真正的剧情事实整段丢掉
+      //   （"扩音器广播""褚澈限定十分钟""铁狮提醒紧弩弦"等），
+      //   只剩前 3 条"结束条件原文/成功条件/尚未命中"这类元描述 —— 与"更大信息密度"的目标相反。
+      //   现在按 occurred_facts 的同一口径（shortText 60 字）比对，
+      //   既消掉重复，又一条不丢。
+      //   不设置 / 自定义两档保持原样（不限条数、不限字数、不去重）。
       facts: shouldSuppressGuideEvent
         ? [
           "当前无进行中的任务",
           "应根据用户最新输入继续自由剧情",
         ]
+        : factDedup
+        ? (Array.isArray(currentEvent.eventFacts)
+            ? currentEvent.eventFacts
+                .map((item: unknown) => normalizeScalarText(item))
+                .filter(Boolean)
+            : []
+          ).filter((item) => !occurredFacts.includes(shortText(item, 60) || ""))
         : Array.isArray(currentEvent.eventFacts)
         ? currentEvent.eventFacts
             .map((item: unknown) => normalizeScalarText(item))
@@ -481,6 +726,14 @@ function buildChapterJudgePrompt(input: {
   worldKnowledge?: string;
   /** 带进 prompt 的最近对话条数上限（编排请求参数可覆盖；null = 沿用默认 10 条） */
   recentTurnsLimit?: number | null;
+  /** 章节正文取法：full=整章（默认）/ current_phase=仅当前阶段（极速档） */
+  chapterScope?: "full" | "current_phase";
+  /** 最近对话取法：turns=按条数（默认，不设置 / 均衡 / 自定义三档）/ stage=按阶段边界（仅极速档） */
+  recentScope?: AgentRecentScope;
+  /** 是否对 current_event.facts 去重（极速 / 均衡档开启） */
+  factDedup?: boolean;
+  /** 是否在 chapter 上附加 current_phase 指针（均衡档开启，正文不动） */
+  phasePointer?: boolean;
 }): string {
   const snapshotText = JSON.stringify(buildChapterJudgeInputSnapshot(input), null, 2);
   return input.worldKnowledge
@@ -488,7 +741,21 @@ function buildChapterJudgePrompt(input: {
     : snapshotText;
 }
 
-async function loadChapterJudgePrompt(): Promise<string> {
+/**
+ * 读取章节判定提示词。
+ *
+ * 极速档读 `story-chapter-fast`，均衡档读 `story-chapter-balanced`，
+ * 不设置 / 自定义两档仍读 `story-chapter`，保证这两档行为逐字节不变。
+ *
+ * 为什么拆 code 而不是在运行时拼接：提示词可从 DB 后台编辑，
+ * 同一个 code 里做条件分支会把"用户编辑的内容"和"程序的改动"搅在一起，
+ * 拆成独立 code 后，各档各自可独立预览、独立回滚。
+ *
+ * @param mode 参数模式；只有 fast / balanced 会换 code
+ */
+async function loadChapterJudgePrompt(mode?: StoryAgentParamMode): Promise<string> {
+  if (mode === "fast") return getPromptByCode("story-chapter-fast");
+  if (mode === "balanced") return getPromptByCode("story-chapter-balanced");
   return getPromptByCode("story-chapter");
 }
 
@@ -586,7 +853,9 @@ async function evaluateChapterOutcomeByAi(input: EvaluateRuntimeOutcomeInput): P
   }
  const start = Date.now();
   /*story-chapter*/
-  const prompt = await loadChapterJudgePrompt();
+  // 通用提示词：不设置 / 均衡 / 自定义三档走这里，
+  // 读取时机与改动前完全一致（仍在读设置之前），保证早返回路径不被影响。
+  let prompt = await loadChapterJudgePrompt();
   if (!prompt) {
     buildChapterJudgeStats({
       systemPrompt: "",
@@ -609,6 +878,16 @@ async function evaluateChapterOutcomeByAi(input: EvaluateRuntimeOutcomeInput): P
   // ★ 编排请求参数（设置页「模型调整 → 编排请求参数 → 章节判定参数」）。
   //   默认全部为 null → 完全沿用程序代码里的原始默认值（世界书 GLOBAL 预算 / 最近 10 条对话 / 不重试）。
   const agentParams = await resolveAgentParams(input.userId, "chapterJudge");
+  const isFastMode = agentParams.mode === "fast";
+  const isBalancedMode = agentParams.mode === "balanced";
+  // ★ 极速档 / 均衡档：把上面读到的通用提示词换成各自专用版。
+  //   放在这里而不是把整段提前，是为了让"提示词缺失 → 回退规则判定"这条
+  //   早返回路径保持改动前的顺序（不读设置、不碰 DB）。
+  //   专用版读不到时保留通用版，避免出现"没有提示词可用"的死路。
+  if (isFastMode || isBalancedMode) {
+    const modePrompt = await loadChapterJudgePrompt(agentParams.mode);
+    if (modePrompt) prompt = modePrompt;
+  }
   // ★ 世界书注入：章节判定参考世界设定
   let worldKnowledge = "";
   const wId = Number(input.world?.id || 0);
@@ -630,6 +909,14 @@ async function evaluateChapterOutcomeByAi(input: EvaluateRuntimeOutcomeInput): P
     ...input,
     worldKnowledge,
     recentTurnsLimit: resolveAgentRecentTurns(agentParams, 10),
+    // ★ 档位差异只落在这四个开关上：
+    //   - 极速档：正文只带当前阶段 + 对话按 stage 边界（不再被 3 条硬砍）+ 事实去重；
+    //   - 均衡档：整章正文一字不改，只加 current_phase 指针 + 对话按 stage 边界但锁 6 条 + 事实去重；
+    //   - 不设置 / 自定义：四个值都是默认（full / turns / false / false），快照与改动前逐字节一致。
+    chapterScope: isFastMode ? "current_phase" : "full",
+    recentScope: agentParams.ctxRecentScope,
+    factDedup: isFastMode || isBalancedMode,
+    phasePointer: isBalancedMode,
   });
   const buildMs = Date.now() - buildStartedAt;
   let rawText = "";

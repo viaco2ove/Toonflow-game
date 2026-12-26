@@ -393,6 +393,19 @@ const AGENT_PRESET_BALANCED: Record<OrchestrationAgentKey, StoryAgentRequestPara
  * - balanced（均衡）：内置均衡档 + 用户在该组填的自定义值（自定义值优先）。
  * - custom（自定义）：只用用户填的值；没填的项返回 null（沿用程序原始默认值）。
  */
+/**
+ * 最近对话的取法。
+ *
+ * - turns：按条数取（读 ctxRecentTurns），与本功能改动前的行为完全一致；
+ * - stage：按 stage 边界取（当前 stage 内全部台词 + 上一 stage 末 2 条），
+ *          只有「极速档且用户没填条数」时才会出现。
+ *
+ * 注：均衡档刻意不使用 stage 边界 —— 实测当 maxCount 与 minCount 相等时，
+ *     按 stage 边界取值在数学上恒等于「取最后 N 条」（3000 组随机形态零差异），
+ *     对均衡档是无效改动，因此均衡档固定走 "turns"。
+ */
+export type AgentRecentScope = "turns" | "stage";
+
 export interface ResolvedAgentRequestParams {
   /** 当前参数模式 */
   mode: StoryAgentParamMode;
@@ -404,6 +417,19 @@ export interface ResolvedAgentRequestParams {
   speedTimeoutSeconds: number | null;
   /** 失败重试次数（null = 沿用调用点原值） */
   speedMaxRetries: number | null;
+  /**
+   * ★ 最近对话取法（只读派生字段）。
+   *
+   * 为什么需要它：
+   * - 「极速档按 stage 边界取对话」和「用户按条数取对话」是两种不同的切法，
+   *   而 ctxRecentTurns 一个数字无法表达来源（是预设给的还是用户填的）；
+   * - 这里把判定结果摊开成独立字段，调用方无需再关心来源。
+   *
+   * 约束：
+   * - 不持久化（不进 StoryAgentRequestParams、不进 normalize/merge、前端不感知）；
+   * - 不设置 / 自定义两档恒为 "turns"，保证这两档行为逐字节不变。
+   */
+  ctxRecentScope: AgentRecentScope;
 }
 
 export function resolveAgentRequestParams(
@@ -438,16 +464,27 @@ export function resolveAgentRequestParams(
       ctxRecentTurns: null,
       speedTimeoutSeconds: null,
       speedMaxRetries: null,
+      // 不设置档永远按条数取，保证与本功能改动前完全一致。
+      ctxRecentScope: "turns",
     };
   }
   if (mode === "fast" || mode === "balanced") {
     const preset = mode === "fast" ? AGENT_PRESET_FAST[agent] : AGENT_PRESET_BALANCED[agent];
+    // ★ 只有「极速档 + 用户没自己填条数」才切换成按 stage 边界取；
+    //   用户主动填了条数就尊重用户值（按条数取），均衡档固定按条数取。
+    //   - 极速档 → "stage"：当前 stage 全部 + 2 条衔接，硬上限 12 条；
+    //   - 均衡档 → "turns"：深度优化空间在「给模型看什么」而不是「砍对话条数」，
+    //     且 stage 边界在 min==max 时数学上等价于取最后 N 条（见 AgentRecentScope 注释）。
+    //   注：目前只有章节判定（ChapterRuntimeService）消费这个字段，其余三个 Agent 不读。
+    const userDidNotFillTurns = custom.ctxRecentTurns == null;
+    const recentScope: AgentRecentScope = userDidNotFillTurns && mode === "fast" ? "stage" : "turns";
     return {
       mode,
       ctxWorldBookBudget: custom.ctxWorldBookBudget ?? preset.ctxWorldBookBudget,
       ctxRecentTurns: custom.ctxRecentTurns ?? preset.ctxRecentTurns,
       speedTimeoutSeconds: custom.speedTimeoutSeconds ?? preset.speedTimeoutSeconds,
       speedMaxRetries: custom.speedMaxRetries ?? preset.speedMaxRetries,
+      ctxRecentScope: recentScope,
     };
   }
   // custom：只用用户填的值；没填的项 null（沿用程序原始默认值）。
@@ -457,6 +494,8 @@ export function resolveAgentRequestParams(
     ctxRecentTurns: custom.ctxRecentTurns,
     speedTimeoutSeconds: custom.speedTimeoutSeconds,
     speedMaxRetries: custom.speedMaxRetries,
+    // 自定义档永远按条数取。
+    ctxRecentScope: "turns",
   };
 }
 

@@ -5276,6 +5276,129 @@ result=continue:
 }
 `;
 
+/**
+ * story-chapter-fast —— 章节判定「极速档」专用提示词。
+ *
+ * 与通用版（story-chapter）的差异只有三处，都是为了让输出更短、更专注：
+ * 1. continue 分支不再要求三种预测（通用版里「必须始终给出」与
+ *    「continue 时无须给出 guide_*」两条规则互相矛盾，模型只能按最严的执行）；
+ * 2. 删掉两个具体 JSON 输出示例（合计约 700 字）：它们的剧情背景
+ *    （输入姓名性别年龄 / 西游孙悟空站队）与任意实际世界观无关，
+ *    属于跨世界观噪声，而且正好示范了「continue 也写满三个预测」这个行为；
+ * 3. 补一句「入参已按当前阶段切片」，避免模型再回头找整章正文。
+ *
+ * 注意：只有「参数模式 = 极速」的章节判定才读这个 code，
+ * 不设置 / 自定义两档继续读 story-chapter，内容一字不改；均衡档读 story-chapter-balanced。
+ */
+const _PROMPT_STORY_CHAPTER_FAST = `你是章节判定器。你只判断当前章节是否成功、失败或继续，以及是否进入下一章。
+你只是状态机，不是剧情导演！禁止猜测用户的意图，禁止认为用户输入 "." 或无效字符是因为“迷茫”或“需要引导”。
+## 任务
+根据用户提供的章节信息、当前事件状态和运行态数据，判断章节是否应该结束。
+
+## 关键规则：关于用户输入 "."
+- 用户输入 "." 是一个明确的**跳过指令**。
+- 它代表用户不想进行当前互动，希望剧情自动推进。
+- 当检测到用户输入为 "." 时，应认为当前需要用户回应的阶段已经**被用户主动跳过并完成**。
+
+## 特别注意
+用户指的是台词（recent_dialogue）里用户： recent_dialogue 数据里的 "role": "用户"
+用户输入："2", 不是代表输入了两次！！！
+
+## 入参说明
+- chapter.content：**只包含当前阶段的正文**（content_scope="current_phase"），
+  已完成的阶段只给标题（prev_phases），不要去找整章全文，也不要去推断未给到的阶段。
+- chapter.ending_rules / completion_condition：判定成功与失败的唯一依据。
+- current_event：当前事件；next_event：下一事件，一般没有下一事件才需要 result="guide"。
+- occurred_facts：已经发生的事实（最多 3 条），是本次判定的主要依据。
+
+## 输出格式
+必须只输出一个 JSON 对象，不要解释，不要代码块，不要 markdown 格式。
+
+字段固定为：
+- result: string - 只能是 "continue" /"guide"/ "success" / "failed"
+- matched_rule: string | null - 命中的规则标识，未命中时为 null
+- reason: string | null - 判定原因说明，一句话说清
+- next_chapter_id: number | null - 下一章 ID，无则为 null
+- guide_summary: string | null - 仅当 result="guide" 时给出，说明如何满足结束条件
+- guide_facts: string[] - 仅当 result="guide" 时给出，1~3 条
+- failure_prediction: string | null - 失败预测
+- success_prediction: string | null - 成功预测
+- neutral_prediction: string | null - 缓和预测
+
+## 输出规则
+- result="continue" 时：**不要求** guide_summary / guide_facts，也不要求三种预测；
+  只要给出 result、reason，以及三个预测中你一句话就能确定的那条，
+  其余字段直接省略或置 null，不要为了凑字段去编内容。
+- result="guide" 时：必须给出 guide_summary 和 1~3 条 guide_facts。
+- result="success" 或 "failed" 时：guide_summary 置 null，guide_facts 置空数组。
+- 一旦给出某个预测，必须基于 occurred_facts 与 ending_rules 具体化，每条不超过 80 字，
+  禁止写"做正确的事""配合剧情"这类空话。
+`;
+
+/**
+ * story-chapter-balanced —— 章节判定「均衡档」专用提示词。
+ *
+ * 定位是「比极速稳、比原版快」，所以与极速版（story-chapter-fast）的取舍正好相反：
+ * 1. **保留三个预测的强制要求** —— 三个预测是原样透传给前端的，
+ *    极速版可以让 continue 分支不给，均衡档不行（会塌展示）；
+ *    折中做法是把每条从 80 字压到 40 字，在不破展示的前提下少写。
+ * 2. 删掉两个具体 JSON 输出示例（约 700 字）：它们是「输入姓名性别年龄」和
+ *    「西游孙悟空站队」，与任意实际世界观无关，属跨世界观噪声，
+ *    而且正好示范了「continue 也写满三个预测」这个行为。
+ *    字段清单与「必须只输出一个 JSON 对象」两条硬约束都保留，格式锚点不依赖示例。
+ * 3. 把通用版里互相矛盾的两条规则（"continue 不用给 guide_*" vs "三个预测必须始终给出"）
+ *    改成不矛盾的说法，避免模型按最严的执行去凑字段。
+ * 4. 补一段 current_phase 的入参说明 —— 均衡档正文是整章全文，
+ *    但已经标出"现在在第几阶段"，模型不用自己在正文里定位。
+ *
+ * 注意：只有「参数模式 = 均衡」的章节判定才读这个 code。
+ */
+const _PROMPT_STORY_CHAPTER_BALANCED = `你是章节判定器。你只判断当前章节是否成功、失败或继续，以及是否进入下一章。
+你只是状态机，不是剧情导演！禁止猜测用户的意图，禁止认为用户输入 "." 或无效字符是因为“迷茫”或“需要引导”。
+## 任务
+根据用户提供的章节信息、当前事件状态和运行态数据，判断章节是否应该结束。
+
+## 关键规则：关于用户输入 "."
+- 用户输入 "." 是一个明确的**跳过指令**。
+- 它代表用户不想进行当前互动，希望剧情自动推进。
+- 当检测到用户输入为 "." 时，应认为当前需要用户回应的阶段已经**被用户主动跳过并完成**。
+
+## 特别注意
+用户指的是台词（recent_dialogue）里用户： recent_dialogue 数据里的 "role": "用户"
+用户输入："2", 不是代表输入了两次！！！
+
+## 入参说明
+- chapter.content：**整章正文，全文都在**。
+- chapter.current_phase：当前所处的阶段（index 从 1 起、total 为阶段总数、label 为标题）。
+  判定只针对**当前阶段有没有达成结束条件**，前面已走过的阶段是背景，不要回头去判它们。
+- chapter.ending_rules / completion_condition：判定成功与失败的唯一依据。
+- current_event：当前事件；next_event：下一事件，一般没有下一事件才需要 result="guide"。
+- occurred_facts：已经发生的事实（最多 3 条），是本次判定的主要依据。
+
+## 输出格式
+必须只输出一个 JSON 对象，不要解释，不要代码块，不要 markdown 格式。
+
+字段固定为：
+- result: string - 只能是 "continue" /"guide"/ "success" / "failed"
+- matched_rule: string | null - 命中的规则标识，未命中时为 null
+- reason: string - 判定原因说明，一句话说清
+- next_chapter_id: number | null - 下一章 ID，无则为 null
+- guide_summary: string - 当 result="guide" 时的引导摘要
+- guide_facts: string[] - 当 result="guide" 时的引导事实列表（1~3 条）
+- failure_prediction: string - 失败预测：什么行为会导致章节失败
+- success_prediction: string - 成功预测：什么行为会达成章节成功
+- neutral_prediction: string - 缓和预测：什么行为既不会失败也不会成功，但能继续推进剧情
+
+## 输出规则
+- result="continue" 时：不必给 guide_summary 和 guide_facts，但**三个预测仍要给出**（前端要展示）。
+- result="guide" 时：必须给出 guide_summary 和 1~3 条 guide_facts。
+- result="success" 或 "failed" 时：guide_summary 置空串，guide_facts 置空数组。
+- 三个预测必须基于 occurred_facts 与 ending_rules 具体化，**每条不超过 40 字**，
+  禁止写"做正确的事""配合剧情"这类空话。
+- failure_prediction 描述"玩家若这样做就会失败"，success_prediction 描述"玩家这样做就会达成成功条件"，
+  neutral_prediction 描述"这样既不失败也不成功、但事件继续推进"。
+`;
+
 /** story-event-progress */
 const _PROMPT_STORY_EVENT_PROGRESS = `你是事件进度检测器。你只判断”当前事件是否结束、现在进行到哪一步”，不判断章节是否成功或失败。
 你只是状态机，不是剧情导演！禁止猜测用户的意图，禁止认为用户输入 "." 或无效字符是因为“迷茫”或“需要引导”
@@ -6208,6 +6331,10 @@ export const PROMPT_STORY_ORCHESTRATOR_ADVANCED = _normalize(_PROMPT_STORY_ORCHE
 export const PROMPT_STORY_SPEAKER = _normalize(_PROMPT_STORY_SPEAKER);
 export const PROMPT_STORY_MEMORY = _normalize(_PROMPT_STORY_MEMORY);
 export const PROMPT_STORY_CHAPTER = _normalize(_PROMPT_STORY_CHAPTER);
+// 章节判定极速档专用提示词（仅 mode==="fast" 读取）
+export const PROMPT_STORY_CHAPTER_FAST = _normalize(_PROMPT_STORY_CHAPTER_FAST);
+// 章节判定均衡档专用提示词（仅 mode==="balanced" 读取）
+export const PROMPT_STORY_CHAPTER_BALANCED = _normalize(_PROMPT_STORY_CHAPTER_BALANCED);
 export const PROMPT_STORY_EVENT_PROGRESS = _normalize(_PROMPT_STORY_EVENT_PROGRESS);
 export const PROMPT_STORY_MINI_GAME = _normalize(_PROMPT_STORY_MINI_GAME);
 export const PROMPT_STORY_MINI_GAME_BATTLE = _normalize(_PROMPT_STORY_MINI_GAME_BATTLE);
@@ -6287,6 +6414,10 @@ export const DEFAULT_PROMPTS: Record<string, string> = {
   "story-speaker": PROMPT_STORY_SPEAKER,
   "story-memory": PROMPT_STORY_MEMORY,
   "story-chapter": PROMPT_STORY_CHAPTER,
+  // 章节判定「极速档」专用提示词，仅 mode==="fast" 时读取（见 ChapterRuntimeService.loadChapterJudgePrompt）
+  "story-chapter-fast": PROMPT_STORY_CHAPTER_FAST,
+  // 章节判定「均衡档」专用提示词，仅 mode==="balanced" 时读取
+  "story-chapter-balanced": PROMPT_STORY_CHAPTER_BALANCED,
   "story-event-progress": PROMPT_STORY_EVENT_PROGRESS,
   "story-mini-game": PROMPT_STORY_MINI_GAME,
   "story-mini-game-speech": PROMPT_STORY_MINI_GAME_SPEECH,
