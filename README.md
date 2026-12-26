@@ -21,6 +21,11 @@
 插件现在只有一个 野外生存（实际是个cavas 俯视 冒险游戏，特意做成 需要安装地图模仿魔兽争霸 地图编辑器效果）
 分类: 大模型驱动的文字冒险 / 角色扮演（LLM-driven Text RPG / AVG）
 
+# run
+## 本地运行
+yarn local
+npm run local
+
 # Toonflow
 [README.o1.md](md/README.Toonflow.md)
 Toonflow 是"Toonflow Game" 的前身，在当前项目更多是残留功能而不是主要功能。

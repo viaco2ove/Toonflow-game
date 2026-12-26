@@ -2,6 +2,7 @@ import u from "@/utils";
 import { loadPromptsByCodes } from "@/lib/promptHelper";
 import {
   ChapterRuntimePhase,
+  ChapterProgressState,
   isFreeChapterRuntimeMode,
   JsonRecord,
   RuntimeCurrentEventState,
@@ -1454,6 +1455,177 @@ function buildPromptSafePhaseGoal(input: {
   return summary || phaseLabel;
 }
 
+// ★ 编排师极速档（O2）：把「当前阶段的 stage 状态序列」做成当前事件摘要。
+//
+// 为什么需要：
+// - current_event.eventSummary 为空时，buildPromptSafeEventSummary 会 fallback 到
+//   summarizeDirectiveLikeTextFull(整章正文)，实测 2265 字，其中约七成是已经演完的 phase，
+//   与本轮「该谁说话」没有关系；
+// - 而真正相关的信息有两条：① 当前这一步的全文（已由 curr_stage 提供）；② 现在第几步、后面还有几步。
+//   本函数只产出第 ② 条，与 curr_stage 互补，不重复。
+//
+// 产出形态（与 ChapterProgressEngine 生成阶段序列的口径一致）：
+//   [前方·无人城镇] [s]广播 → [i]十分钟 → []用户发言
+//   后续：十分钟——队伍前方传来扩音器的喊话…；用户发言——等待用户行动
+//
+// 返回空串表示「当前阶段没有 stage 信息」，调用方据此回退到原逻辑。
+function buildFastStageSequenceSummary(input: {
+  currentPhase: ChapterRuntimePhase | null;
+  currentPhaseLabel: string;
+  progress: ChapterProgressState;
+}): string {
+  const stages = Array.isArray(input.currentPhase?.stages) ? input.currentPhase.stages : [];
+  if (!stages.length) return "";
+  const stageIndex = Math.max(0, Number(input.progress?.stageIndex) || 0);
+  // 事件已完成时把当前 stage 也按 [s] 处理，避免模型以为还要再推进一遍。
+  const currentStageDone = normalizeScalarText(input.progress?.eventStatus) === "completed";
+  const parts = stages.map((stage, index) => {
+    let status = "";
+    if (index < stageIndex) status = "s";
+    else if (index === stageIndex) status = currentStageDone ? "s" : "i";
+    const label = normalizeScalarText(stage?.label) || `步骤${index + 1}`;
+    return `[${status}]${label}`;
+  });
+  const phaseLabel = normalizeScalarText(input.currentPhaseLabel) || "当前阶段";
+  const lines = [`[${phaseLabel}] ${parts.join(" → ")}`];
+  // 「后续」只给进行中与未开始的 stage 要点（最多 2 条），
+  // 让编排师知道下一步要发生什么，从而判断该不该现在把话头交给用户。
+  const upcoming = stages
+    .slice(stageIndex, stageIndex + 2)
+    .map((stage) => {
+      const label = normalizeScalarText(stage?.label);
+      const stageBrief = shortText(normalizeScalarText(stage?.targetSummary), 60);
+      if (!label) return "";
+      return stageBrief ? `${label}——${stageBrief}` : label;
+    })
+    .filter(Boolean);
+  if (upcoming.length) {
+    lines.push(`后续：${upcoming.join("；")}`);
+  }
+  return lines.join("\n");
+}
+
+// ★ 编排师极速档（O3）：极简角色参数，只保留「角色名 + 性格 + 等级」。
+//
+// 为什么保留等级：等级决定角色能不能出场、能不能打，是编排师选人的硬判据；
+// 真正该省的是「角色关键信息」（背景故事），它只影响"演得像不像"，不影响"选谁"。
+// 性格压到 60 字是折中：再短会让模型失去选人依据，不压则 8 个未出场 NPC 省不出体积。
+function describeRoleBrief(role: RuntimeStoryRole | null | undefined): string {
+  if (!role) return "";
+  const card = asRecord(role.parameterCardJson);
+  const levelValue = normalizeScalarText(card.level);
+  const levelDesc = normalizeScalarText(card.level_desc || card.levelDesc);
+  const level = shortText([levelValue, levelDesc].filter(Boolean).join("/"), 40);
+  const personality = shortText(normalizeScalarText(card.personality), 60);
+  const parts = [
+    `角色名:${normalizeScalarText(role.name)}`,
+    personality ? `性格:${personality}` : "",
+    level ? `等级:${level}` : "",
+  ].filter(Boolean);
+  return parts.join("|") || `角色名:${normalizeScalarText(role.name)}`;
+}
+
+// ★ 编排师极速档（O3）：收集「本轮相关角色名」，用于决定谁的参数给完整版。
+// 三个来源：最近对话的发言者、turn_state 预期发言者。
+// 玩家 / 旁白 / 万能角色不在这里判断，它们固定给完整参数（见 buildOrchestratorInputSnapshot）。
+function collectFastTieredRelatedRoleNames(payload: OrchestratorPromptPayload): Set<string> {
+  const names = new Set<string>();
+  for (const turn of payload.recentDialogue || []) {
+    const roleName = normalizeScalarText(turn?.role);
+    if (roleName) names.add(roleName);
+  }
+  const expectedRole = normalizeScalarText(payload.turnState?.expectedRole);
+  if (expectedRole) names.add(expectedRole);
+  return names;
+}
+
+// ★ 编排师均衡档（B2）：把「整章正文」换成「分段章节视图」。
+//
+// 为什么需要：
+// - current_event.eventSummary 为空时，buildPromptSafeEventSummary 会 fallback 到整章正文，
+//   实测 2265 字，其中 1845 字（81.5%）是已经演完的 phase（用 current_phase.label 定位实测）；
+// - 极速档用「只给当前阶段的 stage 序列」绕开了它，但那等于放弃全局剧情视野，属于极速档的取舍；
+// - 均衡档的定位是「比极速稳」，所以保留结构、只删已演完的正文。
+//
+// 产出形态（状态口径与 ChapterProgressEngine 的 [s]/[i]/[] 完全一致）：
+//   [s]队尾·三道疤的二八大杠：用户发言 → 别车
+//   [s]掉队
+//   [i]前方·无人城镇：广播 → 十分钟 → 用户发言
+//     广播：@旁白：趁着喘息……（已完成 stage 只给 60 字概要）
+//     十分钟：@旁白：队伍前方传来扩音器的喊话……（当前 stage 给全文）
+//     用户发言（未开始 stage 无正文时只留标签）
+//   []（更后面的 phase，每 phase 一句 80 字概要）
+//
+// 数据源是 runtimeOutline 的结构化 phase/stage（normalizeChapterRuntimeOutline），
+// 不解析章节正文文本；stage.targetSummary 本身就是从正文切出来的同源内容。
+//
+// 返回空串表示「章节没有 outline phase 信息」，调用方据此回退到原逻辑。
+function buildBalancedSegmentedChapterSummary(input: {
+  chapter: any;
+  currentPhase: ChapterRuntimePhase | null;
+  progress: ChapterProgressState;
+}): string {
+  const outline = normalizeChapterRuntimeOutline(input.chapter?.runtimeOutline);
+  const phases = Array.isArray(outline.phases) ? outline.phases : [];
+  if (!phases.length) return "";
+  // 当前 phase 锚点优先用进度里的 phaseId；进度缺失时才退回调用方传入的 currentPhase.id。
+  const phaseId = normalizeScalarText(input.progress?.phaseId) || normalizeScalarText(input.currentPhase?.id);
+  const locatedIndex = phaseId ? phases.findIndex((item) => normalizeScalarText(item?.id) === phaseId) : -1;
+  // 定位失败时按第一章处理：此时所有 phase 都会走「未开始」分支，只给概要，体积仍然可控。
+  const currentPhaseIndex = locatedIndex >= 0 ? locatedIndex : 0;
+  const stageIndex = Math.max(0, Number(input.progress?.stageIndex) || 0);
+  // 事件已完成时把当前 stage 也标成 [s]，避免模型以为还要再推进一遍。
+  const currentStageDone = normalizeScalarText(input.progress?.eventStatus) === "completed";
+  const lines: string[] = [];
+
+  phases.forEach((phase, phaseIndex) => {
+    const phaseLabel = normalizeScalarText(phase?.label) || `阶段${phaseIndex + 1}`;
+    const stages = Array.isArray(phase?.stages) ? phase.stages : [];
+
+    // ① 已完成的 phase：只给「phase 名 + stage 名」骨架，不给任何正文。
+    if (phaseIndex < currentPhaseIndex) {
+      const stageLabels = stages
+        .map((stage) => normalizeScalarText(stage?.label))
+        .filter(Boolean);
+      lines.push(stageLabels.length ? `[s]${phaseLabel}：${stageLabels.join(" → ")}` : `[s]${phaseLabel}`);
+      return;
+    }
+
+    // ② 当前 phase：先给整段 stage 状态序列，再给每个 stage 的正文。
+    if (phaseIndex === currentPhaseIndex) {
+      const markers = stages.map((stage, index) => {
+        let status = "";
+        if (index < stageIndex) status = "s";
+        else if (index === stageIndex) status = currentStageDone ? "s" : "i";
+        const label = normalizeScalarText(stage?.label) || `步骤${index + 1}`;
+        return `[${status}]${label}`;
+      });
+      const currentMark = currentStageDone ? "s" : "i";
+      lines.push(markers.length ? `[${currentMark}]${phaseLabel}：${markers.join(" → ")}` : `[${currentMark}]${phaseLabel}`);
+      stages.forEach((stage, index) => {
+        const label = normalizeScalarText(stage?.label);
+        if (!label) return;
+        const summary = normalizeScalarText(stage?.targetSummary);
+        // summary 与 stage 名完全相同（例如「用户发言」这种占位 stage）时不再重复一遍名字。
+        if (!summary || summary === label) {
+          lines.push(`  ${label}`);
+          return;
+        }
+        // 已演完的 stage 只给 60 字（它是"这条已经发生过了"），当前与未开始的给全文
+        // —— 这两类才是编排师判断"该不该现在交还发言权"的依据。
+        lines.push(`  ${label}：${index < stageIndex ? shortText(summary, 60) : summary}`);
+      });
+      return;
+    }
+
+    // ③ 未开始的 phase：每 phase 一句 80 字概要，保住未来走向。
+    const brief = shortText(normalizeScalarText(phase?.targetSummary), 80);
+    lines.push(brief ? `[]${phaseLabel}：${brief}` : `[]${phaseLabel}`);
+  });
+
+  return lines.join("\n");
+}
+
 // 编排 prompt 不再直接带整段章节正文，只保留用户交互节点和开场白等结构化输入。
 function buildPromptSafeChapterDirective(_input: {
   chapterDirective: string;
@@ -2358,12 +2530,35 @@ function shouldAttachOrchestratorEventSeed(payload: OrchestratorPromptPayload): 
   return !hasCurrentEventContent;
 }
 
-function buildOrchestratorInputSnapshot(payload: OrchestratorPromptPayload, compactMode = false): JsonRecord {
-  const roleList = payload.roles.map((role) => ({
-    role_type: sanitizeRoleType(role.roleType),
-    name: normalizeScalarText(role.name),
-    profile: describeRole(role, compactMode),
-  }));
+// ★ roleProfileTiered 只由「编排师极速档」传 true（见 runNarrativePlan）。
+//   它必须独立于 compactMode 传参：compactMode 是另一套开关（payloadMode），复用它会让所有档一起变。
+function buildOrchestratorInputSnapshot(
+  payload: OrchestratorPromptPayload,
+  compactMode = false,
+  roleProfileTiered = false,
+): JsonRecord {
+  // 极速档分层用：本轮相关角色名（最近对话发言者 + 预期发言者）。
+  // 未开启分层时保持为空集合，等价于「全部角色给完整参数」，与改动前逐字节一致。
+  const relatedRoleNames = roleProfileTiered ? collectFastTieredRelatedRoleNames(payload) : null;
+  const roleList = payload.roles.map((role) => {
+    const roleType = sanitizeRoleType(role.roleType);
+    const roleName = normalizeScalarText(role.name);
+    // ★ 名单一条都不删：编排师的职责就是从完整候选池里选人，删名单等于让它盲选。
+    //   只压缩「本轮无关的普通 NPC」的参数：
+    //   - player / narrator / general 固定给完整参数
+    //     （玩家是用户本人；旁白是价值最高的兜底位，压它会把编排师推向旁白；万能角色要代演任意未登记身份）；
+    //   - 出现在本轮对话或 turn_state 里的角色给完整参数（这就是"本轮要它说话"的最强信号）。
+    const keepFullProfile = !roleProfileTiered
+      || roleType === "player"
+      || roleType === "narrator"
+      || roleType === "general"
+      || Boolean(relatedRoleNames?.has(roleName));
+    return {
+      role_type: roleType,
+      name: roleName,
+      profile: keepFullProfile ? describeRole(role, compactMode) : describeRoleBrief(role),
+    };
+  });
   const eventWindow = payload.currentEventWindow || "";
   const snapshot: JsonRecord = {
     world: {
@@ -2427,8 +2622,14 @@ function buildOrchestratorInputSnapshot(payload: OrchestratorPromptPayload, comp
   return snapshot;
 }
 
-function buildOrchestratorUserPrompt(payload: OrchestratorPromptPayload, compactMode = false): string {
-  return JSON.stringify(buildOrchestratorInputSnapshot(payload, compactMode), null, 2);
+// ★ roleProfileTiered 与 compactMode 是两个独立开关，必须分别传：
+//   compactMode 来自 payloadMode（影响所有档），roleProfileTiered 只由编排师极速档开启。
+function buildOrchestratorUserPrompt(
+  payload: OrchestratorPromptPayload,
+  compactMode = false,
+  roleProfileTiered = false,
+): string {
+  return JSON.stringify(buildOrchestratorInputSnapshot(payload, compactMode, roleProfileTiered), null, 2);
 }
 
 // 把角色发言提示词里的当前事件段独立出来，减少主提示词函数里的条件堆叠。
@@ -4006,6 +4207,8 @@ async function loadStoryPrompts() {
     "story-orchestrator",
     "story-orchestrator-compact",
     "story-orchestrator-advanced",
+    "story-orchestrator-fast",
+    "story-orchestrator-balanced",
     "story-speaker",
     "story-memory",
   ]);
@@ -4016,6 +4219,9 @@ async function loadStoryPrompts() {
     storyOrchestrator: legacyOrchestrator,
     storyOrchestratorCompact: compactOrchestrator,
     storyOrchestratorAdvanced: advancedOrchestrator,
+    // ★ 编排师极速档 / 均衡档专用提示词；读不到时留空，由 resolveOrchestratorPromptVariant 回退到原变体。
+    storyOrchestratorFast: map.get("story-orchestrator-fast") || "",
+    storyOrchestratorBalanced: map.get("story-orchestrator-balanced") || "",
     storySpeaker: map.get("story-speaker") || "",
     storyMemory: map.get("story-memory") || "",
   };
@@ -4036,11 +4242,24 @@ function hasConfiguredStageModel(input: unknown): boolean {
 }
 
 // 根据 payload 模式选择编排 prompt，避免主流程里再次展开 compact/advanced 的回退顺序。
+// ★ fastMode / balancedMode（编排请求参数 mode）优先取各档专用提示词；
+//   读不到时逐级回落原变体，保证「设置里没有这条提示词」也不会出现无提示词可用的死路。
+//   fast 与 balanced 互斥（同一个 mode 只能取一个值），这里按 fast → balanced → compact/advanced 顺序判。
 function resolveOrchestratorPromptVariant(prompts: {
   storyOrchestrator?: string;
   storyOrchestratorCompact?: string;
   storyOrchestratorAdvanced?: string;
-}, compactMode: boolean): string {
+  storyOrchestratorFast?: string;
+  storyOrchestratorBalanced?: string;
+}, compactMode: boolean, fastMode = false, balancedMode = false): string {
+  if (fastMode) {
+    const fastPrompt = normalizeScalarText(prompts.storyOrchestratorFast);
+    if (fastPrompt) return fastPrompt;
+  }
+  if (balancedMode) {
+    const balancedPrompt = normalizeScalarText(prompts.storyOrchestratorBalanced);
+    if (balancedPrompt) return balancedPrompt;
+  }
   return compactMode
     ? (prompts.storyOrchestratorCompact || prompts.storyOrchestrator || prompts.storyOrchestratorAdvanced || "")
     : (prompts.storyOrchestratorAdvanced || prompts.storyOrchestrator || prompts.storyOrchestratorCompact || "");
@@ -4145,6 +4364,29 @@ function buildOrchestratorPromptPayload(input: {
   worldBookBudget?: number;
   /** 带进 prompt 的最近对话条数上限（编排请求参数「编排师参数」可覆盖；null = 沿用程序默认） */
   recentTurnsLimit?: number | null;
+  /**
+   * ★ 编排师极速档 O1：current_phase.goal 只留阶段名。
+   * 默认 false，只有 mode === "fast" 传 true，其余档行为逐字节不变。
+   */
+  phaseGoalMinimal?: boolean;
+  /**
+   * ★ 编排师均衡档 B1：current_phase.goal 只留阶段名。
+   * 与 phaseGoalMinimal 语义相同但**刻意分成两个开关**：
+   * 两档定位不同（极速砍视野、均衡保视野），将来单独回退某一档时不必再动另一个。
+   * 默认 false，只有 mode === "balanced" 传 true。
+   */
+  phaseGoalMinimalBalanced?: boolean;
+  /**
+   * ★ 编排师极速档 O2：当前事件摘要为空时，改用「当前阶段 stage 状态序列」而不是整章正文。
+   * 默认 false，只有 mode === "fast" 传 true。
+   */
+  eventSummaryAsStageSeq?: boolean;
+  /**
+   * ★ 编排师均衡档 B2：当前事件摘要为空时，改用「分段章节视图」（已完成 phase 只给骨架，
+   * 当前 phase 给全文，未开始 phase 给 80 字概要）而不是整章正文。
+   * 默认 false，只有 mode === "balanced" 传 true。
+   */
+  eventSummarySegmented?: boolean;
 }): OrchestratorPromptPayload {
   const shouldSuppressCompletedGuide = shouldSuppressCompletedFreeChapterGuidePrompt({
     chapter: input.chapter,
@@ -4163,7 +4405,28 @@ function buildOrchestratorPromptPayload(input: {
       "应根据用户最新输入继续自由剧情",
     ]
     : input.currentEvent.eventFacts;
-  const promptEventSummary = buildPromptSafeEventSummary({
+  // ★ 编排师极速档（O2）：只在「当前事件摘要为空、原逻辑会退化成整章正文」时接管。
+  //   摘要非空时仍走原逻辑（含截断），保证极速档不会改变正常路径的判定依据。
+  //   自由剧情/已完成引导（shouldSuppressCompletedGuide）会给 effectiveCurrentEventSummary 填占位文本，
+  //   因此也不会误触发本分支。
+  // ★ 编排师均衡档（B2）：同一个 guard，换成「分段章节视图」。
+  //   两者互斥（eventSummaryAsStageSeq 只有极速档传、eventSummarySegmented 只有均衡档传）。
+  const summaryIsEmpty = !normalizeScalarText(effectiveCurrentEventSummary);
+  const fastStageSeqSummary = (input.eventSummaryAsStageSeq && summaryIsEmpty)
+    ? buildFastStageSequenceSummary({
+      currentPhase: input.currentPhase,
+      currentPhaseLabel: effectiveCurrentPhaseLabel,
+      progress: readChapterProgressState(input.state),
+    })
+    : "";
+  const balancedSegmentedSummary = (input.eventSummarySegmented && summaryIsEmpty)
+    ? buildBalancedSegmentedChapterSummary({
+      chapter: input.chapter,
+      currentPhase: input.currentPhase,
+      progress: readChapterProgressState(input.state),
+    })
+    : "";
+  const promptEventSummary = fastStageSeqSummary || balancedSegmentedSummary || buildPromptSafeEventSummary({
     currentEventSummary: effectiveCurrentEventSummary,
     currentPhaseLabel: effectiveCurrentPhaseLabel,
     chapterDirective: input.currentChapter.directive,
@@ -4209,14 +4472,21 @@ function buildOrchestratorPromptPayload(input: {
     storyState: input.compactMode ? shortText(summarizeStoryState(input.state), 180) : summarizeStoryState(input.state),
     turnState: input.turnState,
     currentPhaseLabel: effectiveCurrentPhaseLabel,
+    // ★ 编排师 O1（极速档）/ B1（均衡档）：goal 只留阶段名，
+    //   去掉与 current_event.summary 的整份重复（现状是逐字节复制两份 2265 字）。
+    //   两个档位用**两个独立开关**：极速档 phaseGoalMinimal、均衡档 phaseGoalMinimalBalanced，
+    //   将来单独回退某一档时不用碰另一个。
+    //   非极速/均衡档仍走 buildPromptSafePhaseGoal（含阶段名前缀判断），与改动前逐字节一致。
     currentPhaseGoal: shouldSuppressCompletedGuide
       ? "根据用户最新输入推进自由剧情。"
-      : buildPromptSafePhaseGoal({
-      currentPhaseLabel: effectiveCurrentPhaseLabel,
-      currentEventSummary: effectiveCurrentEventSummary,
-      chapterDirective: input.currentChapter.directive,
-      limit: input.compactMode ? 72 : 96,
-    }),
+      : (input.phaseGoalMinimal || input.phaseGoalMinimalBalanced)
+        ? (effectiveCurrentPhaseLabel || "未命名阶段")
+        : buildPromptSafePhaseGoal({
+          currentPhaseLabel: effectiveCurrentPhaseLabel,
+          currentEventSummary: effectiveCurrentEventSummary,
+          chapterDirective: input.currentChapter.directive,
+          limit: input.compactMode ? 72 : 96,
+        }),
 
     // 当前事件是编排师最重要的上下文，所以先塞完整结构，再用下方两行覆盖成“安全摘要版”。
     ...buildPromptEventContextPayload({
@@ -5213,7 +5483,6 @@ async function doRunNarrativePlan(input: OrchestratorInput): Promise<NarrativePl
   const promptAiConfig = await resolveTextStageModel(input.userId, "storyOrchestratorModel");
   const compactMode = shouldUseCompactOrchestratorPayload(promptAiConfig);
   const orchestratorRuntime = resolveNarrativeRuntimeMeta("storyOrchestratorModel", promptAiConfig, compactMode);
-  const orchestratorPrompt = resolveOrchestratorPromptVariant(prompts, compactMode);
   const allowControlHints = input.allowControlHints !== false;
   const allowStateDelta = input.allowStateDelta !== false;
   const turnState = readRuntimeTurnState(input.state, input.world);
@@ -5246,6 +5515,20 @@ async function doRunNarrativePlan(input: OrchestratorInput): Promise<NarrativePl
   //   参数模式「不设置」时仍走公共组 → 公共组也没勾时回到程序默认值，与改动前完全一致。
   const orchestratorRuntimeSettings = await getStoryRuntimeSettings(input.userId);
   const orchestratorAgentParams = resolveAgentRequestParams(orchestratorRuntimeSettings, "orchestrator");
+  // ★ 编排师极速档（mode = 极速）/ 均衡档（mode = 均衡）开关。
+  //   不设置 / 自定义两档两个值都为 false → 提示词变体、goal、summary、roles 全部走原路径，
+  //   快照与改动前逐字节一致。
+  const orchestratorFastMode = orchestratorAgentParams.mode === "fast";
+  const orchestratorBalancedMode = orchestratorAgentParams.mode === "balanced";
+  // ★ 提示词变体在这里解析（不在上面）：档位来自下面这次设置读取；
+  //   读不到该档专用提示词时 resolveOrchestratorPromptVariant 会自动回落到 compact/advanced，
+  //   不会出现无提示词可用。
+  const orchestratorPrompt = resolveOrchestratorPromptVariant(
+    prompts,
+    compactMode,
+    orchestratorFastMode,
+    orchestratorBalancedMode,
+  );
   // ★ 编排请求参数：该 Agent 自己的接口超时（未设置时沿用公共组 / 不限时）。
   applyAgentTimeout(promptAiConfig as Record<string, unknown>, orchestratorAgentParams);
   const orchestratorWorldBookBudget = resolveAgentWorldBookBudget(
@@ -5268,6 +5551,10 @@ async function doRunNarrativePlan(input: OrchestratorInput): Promise<NarrativePl
     worldBookEntries: input.worldBookEntries,
     worldBookBudget: orchestratorWorldBookBudget,
     recentTurnsLimit: orchestratorAgentParams.ctxRecentTurns,
+    phaseGoalMinimal: orchestratorFastMode,
+    phaseGoalMinimalBalanced: orchestratorBalancedMode,
+    eventSummaryAsStageSeq: orchestratorFastMode,
+    eventSummarySegmented: orchestratorBalancedMode,
   });
   const hasPlayerInput = payload.latestPlayerMessage.length > 0;
   const isSkip = payload.latestPlayerMessage === ".";
@@ -5329,7 +5616,8 @@ async function doRunNarrativePlan(input: OrchestratorInput): Promise<NarrativePl
   const effectiveSystemPrompt = forcePlayerTurn
     ? `${systemPrompt}\n\n【强制兜底】已连续 ${turnState.nonUserOrchestrateStreak} 轮编排未让用户发言。本轮必须把发言权交还给用户：安排当前角色/旁白用一句话自然地把话头递给用户（例如向用户提问、征求用户意见、等待用户行动），并在输出中把 await_user 设为 true、next_speaker 设为用户名（next_role_type=player）。`
     : systemPrompt;
-  const userPrompt = buildOrchestratorUserPrompt(payload, compactMode);
+  // ★ 极速档额外把 roles 里未出场 NPC 的参数压成「角色名 + 性格 + 等级」（名单不删）。
+  const userPrompt = buildOrchestratorUserPrompt(payload, compactMode, orchestratorFastMode);
   const promptBuildMs = Date.now() - buildStartedAt;
   let orchestratorRuntimeError: unknown = null;
   let orchestratorRawText = "";
