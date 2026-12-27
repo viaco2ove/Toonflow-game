@@ -1,6 +1,14 @@
 # xiaomi.mimo.v2（小米,2026_12_27）
 https://mimo.mi.com/docs/zh-CN/quick-start/usage-guide/audio/speech-synthesis-v2.5
 
+支持的模型列表
+当前支持 MiMo-V2.5-TTS 系列的三种模型，模型列表如下：
+
+Model ID	功能	音色	注意事项
+mimo-v2.5-tts	使用预置精品音色进行语音合成	使用预置音色列表中的精品音色	支持唱歌模式，不支持音色设计与音色复刻
+mimo-v2.5-tts-voicedesign	通过文本描述定制音色	通过文本描述自动生成音色，无需预置或音频样本	不支持唱歌模式、预置音色与音色复刻
+mimo-v2.5-tts-voiceclone	基于音频样本复刻任意音色	通过音频样本精准复刻音色，实现任意声音的语音合成	不支持唱歌模式、预置音色与音色设计
+
 ## 非流式调用
 ```
 curl --location --request POST 'https://api.xiaomimimo.com/v1/chat/completions' \
