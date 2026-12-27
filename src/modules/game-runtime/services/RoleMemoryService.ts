@@ -339,6 +339,117 @@ function applyRoleMemoryScopeFilter(
 }
 
 /**
+ * 同义记忆判定阈值（字符 bigram Dice 系数）—— 分两档。
+ *
+ * 定这两档的依据（2026-12-28 用真实运行库 story 50/51 共 504 行、逐对人工核对）：
+ *
+ * - **高置信 >= 0.5**：实测这个区间【没有】假阳性，全是「同一件事被记忆凝练反复写了两遍」
+ *   （0.7~0.9 区间清一色是「油料分配」「抵达无人小镇」「弩箭未回收」这类纯复述），
+ *   直接判重复。
+ * - **中置信 0.35 ~ 0.5**：这个区间既有真同义也有不同事实，必须再加一道判据。
+ *   要抓的真同义：3758「规定持械者限三句话…」vs 3755「限定缚犯回答三句话…」= 0.462；
+ *   要挡的不同事实：3488「归还半桶油+两发荧光石，油账两清」vs 3485「…从褚澈处获得一桶油」= 0.413。
+ *   光看相似度无法兼顾（要抓的 0.462 < 要挡的 0.413 之外的其它例子），
+ *   所以这一档要求【两句的数字集合完全一致】才判重复 —— 实测数字不同的 94 组里
+ *   多数是「同事实的详细版/简略版」（保守漏判，可接受）或真正的状态/数量变化（保护正确）。
+ * - **< 0.35**：不判重复，误删风险陡增。
+ *
+ * ★ 为什么不靠"角色名集合不同"来保护：实测 >= 0.5 的行对里角色名集合不同的 23 组
+ *   全部是「一条是另一条的扩展」（多提了一句某人），不是主语换了，按名字保护只会放过真重复。
+ */
+export const ROLE_MEMORY_DEDUPE_THRESHOLD = 0.5;
+
+/** 中置信下限：0.35 ~ 0.5 之间需要「数字集合一致」才判重复（见上面的实测依据） */
+export const ROLE_MEMORY_DEDUPE_LOW_THRESHOLD = 0.35;
+
+/** 归一化记忆文本：去掉标点与空白，只留中英文数字。 */
+function normalizeMemoryText(text: unknown): string {
+  return String(text || "").replace(/[\s，。；、：:；,.;!?！？"'“”‘’（）()【】\[\]—\-…·]/g, "");
+}
+
+/** 字符 bigram 集合（中文按字切，够用且不需要分词依赖） */
+function buildMemoryBigrams(text: unknown): Set<string> {
+  const normalized = normalizeMemoryText(text);
+  const set = new Set<string>();
+  for (let i = 0; i < normalized.length - 1; i++) set.add(normalized.slice(i, i + 2));
+  return set;
+}
+
+/**
+ * 两条记忆的内容相似度（Dice 系数 = 2|A∩B| / (|A|+|B|)）。
+ *
+ * 为什么不直接用向量余弦：SQL 兜底路径存在的意义就是"向量不可用"，
+ * 那条路径上必须有一个不依赖 embedding 的纯文本判据。
+ */
+export function memoryContentSimilarity(a: unknown, b: unknown): number {
+  const setA = buildMemoryBigrams(a);
+  const setB = buildMemoryBigrams(b);
+  if (!setA.size || !setB.size) return 0;
+  let intersection = 0;
+  for (const gram of setA) if (setB.has(gram)) intersection += 1;
+  return (2 * intersection) / (setA.size + setB.size);
+}
+
+/**
+ * 抽取句中的数量词（阿拉伯数字 + 中文数词），用于中置信区间的保护判据。
+ *
+ * 为什么用「集合」而不是「序列」：两条记忆常把同一个数量写在不同位置
+ * （「十分钟内抬走」vs「抬走…十分钟内」），顺序不该影响判定。
+ */
+function extractNumberTokens(text: unknown): string {
+  const raw = String(text || "");
+  const tokens: string[] = [];
+  for (const matched of raw.matchAll(/\d+/g)) tokens.push(matched[0]);
+  for (const ch of raw) {
+    if ("零一二两三四五六七八九十百千万半".includes(ch)) tokens.push(ch);
+  }
+  return [...new Set(tokens)].sort().join("|");
+}
+
+/**
+ * 判定两条记忆是否是「同一件事被写了两遍」。
+ *
+ * 两档规则见 ROLE_MEMORY_DEDUPE_THRESHOLD 的注释：
+ * >= 0.5 直接判重复；0.35 ~ 0.5 还要数字集合一致；< 0.35 不判。
+ */
+export function isSameMemoryFact(a: RoleMemoryRow, b: RoleMemoryRow): boolean {
+  const similarity = memoryContentSimilarity(a?.content, b?.content);
+  if (similarity >= ROLE_MEMORY_DEDUPE_THRESHOLD) return true;
+  if (similarity < ROLE_MEMORY_DEDUPE_LOW_THRESHOLD) return false;
+  return extractNumberTokens(a?.content) === extractNumberTokens(b?.content);
+}
+
+/**
+ * 在已选条目里找「和 row 是同一件事」的条目下标，没有则返回 -1。
+ *
+ * 只做「同一批召回结果内部」的比对，不跨轮、不扫全库：
+ * 跨库去重既贵（2GB 库全表扫）又危险（会把本轮该读的历史误判成重复）。
+ */
+function findSameFactIndex(picked: RoleMemoryRow[], row: RoleMemoryRow): number {
+  for (let i = 0; i < picked.length; i++) {
+    if (isSameMemoryFact(picked[i], row)) return i;
+  }
+  return -1;
+}
+
+/**
+ * 同义行撞车时，row 是否应该顶替已选的 existing。
+ *
+ * 规则：**新的赢；同一时刻取更长的**。
+ * - 记忆是随剧情推进的，状态会变（"手弩破损" → "手弩已修复"）。
+ *   两条字面高度相似时，晚写入的那条才是当前状态，保留它天然正确，
+ *   所以这里【不需要】再额外加"否定词/数字不同"的保护——那些场景全都被"新的赢"覆盖了。
+ * - 同一批次写入（createdAt 相同）时取更长的那条：实测扩展关系里长的一条带额外信息
+ *   （例：3387 比 3395 多了"等待褚澈决定先抬伤者还是先捆人"）。
+ */
+function shouldReplaceMemoryFact(row: RoleMemoryRow, existing: RoleMemoryRow): boolean {
+  const rowTime = Number(row?.createdAt || 0);
+  const existingTime = Number(existing?.createdAt || 0);
+  if (rowTime !== existingTime) return rowTime > existingTime;
+  return String(row?.content || "").length > String(existing?.content || "").length;
+}
+
+/**
  * 统计一批记忆里「关于自己」的条数（subjectType=npc_self 且 subjectId=说话人）。
  *
  * 为什么单独抽出来：召回日志里 own 是最关键的一个数——
@@ -401,7 +512,24 @@ export async function loadRoleMemoriesForSpeaker(params: {
       .orderBy("createdAt", "desc")
       // ★ 三级排序：并列时按 id 倒序，保证同批次写入的行顺序稳定（见函数注释）
       .orderBy("id", "desc")
-      .limit(limit);
+      // ★ 多取一些候选：同一条事实常被记忆凝练写了两遍（措辞不同），
+      //   直接 limit 会让两条同义行占掉两个名额。去重后再截断到 limit。
+      .limit(Math.min(12, Math.max(limit * 3, limit + 4)));
+
+    // ★ 同义去重：先来的（importance/createdAt 更优）胜出；后到的若更新/更长则原地顶替。
+    //   注意 own 保底要在去重【之后】判断，否则去重可能把唯一的 own 行淘汰掉。
+    const picked: RoleMemoryRow[] = [];
+    let dupSkipped = 0;
+    for (const row of rows) {
+      const sameIndex = findSameFactIndex(picked, row);
+      if (sameIndex < 0) {
+        picked.push(row);
+        continue;
+      }
+      dupSkipped += 1;
+      if (shouldReplaceMemoryFact(row, picked[sameIndex])) picked[sameIndex] = row;
+    }
+    rows = picked.slice(0, limit);
 
     // ★ 保底一条「关于自己」：只在兜底路径补，向量路径由语义分数自然决定
     const ensureOwn = params.ensureOwnMemory !== false;
@@ -415,9 +543,17 @@ export async function loadRoleMemoriesForSpeaker(params: {
         .orderBy("id", "desc")
         .limit(1);
       if (ownRow) {
-        // 替换掉排序最末的一条，保持总条数不变（不放大注入预算）
+        // ★ own 保底优先于去重：这条即使和已选行同义也照换，
+        //   否则「至少一条自己的记忆」这个修复目标会被去重抵消（own 又变回 0）。
         rows = [...rows.slice(0, limit - 1), ownRow];
       }
+    }
+    if (dupSkipped > 0) {
+      console.log("[role-memory] sql dedupe", JSON.stringify({
+        source: "loadRoleMemoriesForSpeaker",
+        dupSkipped,
+        picked: rows.length,
+      }));
     }
 
     // 异步更新命中计数，不阻塞
@@ -687,17 +823,30 @@ export async function recallRoleMemories(params: {
       return rows;
     }
 
-    // 5. 按 score 降序，按条数 + 字符预算裁剪
+    // 5. 按 score 降序，按条数 + 字符预算裁剪（★ 同义行只保留最新一条，见 findSameFactIndex）
     scored.sort((a, b) => b.score - a.score);
     let usedChars = 0;
+    let dupSkipped = 0;
     const picked: RoleMemoryRow[] = [];
     for (const { row } of scored) {
       if (picked.length >= limit) break;
       const itemChars = (row.content?.length ?? 0) + 8; // "【scope】" 约 8 字符
       // ★ 超预算只跳过这一条，不能 break：否则一条长记忆会把后面更短的候选全丢掉
       if (usedChars + itemChars > charBudget) continue;
-      picked.push(row);
-      usedChars += itemChars;
+      const sameIndex = findSameFactIndex(picked, row);
+      if (sameIndex < 0) {
+        picked.push(row);
+        usedChars += itemChars;
+        continue;
+      }
+      // ★ 同义行撞车：不新增条目，只在"更新 / 更长"的那条胜出时原地替换，
+      //   这样名额让给后面的候选，同一条事实不会被注入两遍。
+      dupSkipped += 1;
+      if (shouldReplaceMemoryFact(row, picked[sameIndex])) {
+        const oldChars = (picked[sameIndex]?.content?.length ?? 0) + 8;
+        picked[sameIndex] = row;
+        usedChars = usedChars - oldChars + itemChars;
+      }
     }
 
     // 6. 异步更新命中
@@ -720,6 +869,8 @@ export async function recallRoleMemories(params: {
       provider: providerName,
       dim: embedDim,
       dimMismatch,
+      // 同义行被折叠掉的条数：>0 说明本轮候选里有"同一件事写了两遍"的行
+      dupSkipped,
       // 向量路径不强制保底 own，这里只是可观测量：own=0 说明语义上确实没相关自述记忆
       own: countOwnMemories(picked, speakerName),
       // true = recallQueries 是兜底规则拼的（本轮没有记忆事实/摘要），不是记忆凝练产出
