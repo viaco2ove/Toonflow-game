@@ -19,6 +19,23 @@ const agentRequestParamsShape = z.object({
 });
 
 /**
+ * 角色发言「上下文与接口速度」参数校验形状。
+ *
+ * 与编排 Agent 的四字段不同：角色发言的最近对话是「条数 + 字符上限」双控，
+ * 另外多出「其他角色关键信息条数」与「深度回忆召回预算档位」两项。
+ */
+const speakerRequestParamsShape = z.object({
+  ctxSpeakerTurns: z.number().min(1).max(20).nullable().optional(),
+  ctxSpeakerChars: z.number().min(0).max(8000).nullable().optional(),
+  ctxOtherRoleCount: z.number().min(0).max(20).nullable().optional(),
+  ctxOtherRoleKeyInfoCount: z.number().min(0).max(20).nullable().optional(),
+  ctxWorldBookBudget: z.number().min(0).max(20000).nullable().optional(),
+  speakerRecallBudget: z.enum(["off", "onCompact", "onStandard"]).nullable().optional(),
+  speedTimeoutSeconds: z.number().min(0).max(600).nullable().optional(),
+  speedMaxRetries: z.number().min(0).max(5).nullable().optional(),
+});
+
+/**
  * 保存故事运行时配置（提示词配置页「模型调整」标签页使用）。
  *
  * 字段：
@@ -63,6 +80,9 @@ export default router.post(
     chapterJudgeParams: agentRequestParamsShape.optional(),
     orchestratorParamMode: z.enum(["unset", "fast", "balanced", "custom"]).optional(),
     orchestratorParams: agentRequestParamsShape.optional(),
+    // ★ 角色发言请求参数：第 5 组，字段结构与四个编排 Agent 不同，单独一套形状
+    speakerParamMode: z.enum(["unset", "fast", "balanced", "custom"]).optional(),
+    speakerParams: speakerRequestParamsShape.optional(),
     // ★ 中间 agent 异常静默（默认 false = 不静默，出错时前端可见）
     silentAgentErrors: z.boolean().optional(),
   }),
@@ -100,6 +120,8 @@ export default router.post(
       chapterJudgeParams: req.body.chapterJudgeParams,
       orchestratorParamMode: req.body.orchestratorParamMode,
       orchestratorParams: req.body.orchestratorParams,
+      speakerParamMode: req.body.speakerParamMode,
+      speakerParams: req.body.speakerParams,
       silentAgentErrors: req.body.silentAgentErrors,
     }, userId);
     res.status(200).send(success(result));

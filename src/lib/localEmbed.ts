@@ -191,11 +191,30 @@ export async function getEmbedInstallStatus(): Promise<{
 
   if (state?.status === "installing") {
     const elapsed = state.startedAt ? Date.now() - state.startedAt : 0;
+    const elapsedSec = Math.floor(elapsed / 1000);
+    /**
+     * 状态写着 installing 但本进程里没有任何在跑的安装任务 → 上次安装随进程退出/崩溃中断了
+     * （安装是纯进程内异步任务，没有跨进程的守护）。此时必须报 failed 并放开 canInstall，
+     * 否则状态文件会把用户锁死：不能重装、也不能当已安装用。
+     */
+    if (!activeInstallPromise) {
+      return {
+        status: "failed",
+        installed: false,
+        canInstall: true,
+        message: `上次安装已中断（约 ${Math.max(1, Math.round(elapsedSec / 60))} 分钟前开始，后端进程重启或退出），可重新安装`,
+        model: model.name,
+        dim: model.dim,
+        label: model.label,
+      };
+    }
     return {
       status: "installing",
       installed: false,
       canInstall: false,
-      message: state.message || `正在安装中...（已进行 ${Math.floor(elapsed / 1000)} 秒）`,
+      message: state.message
+        ? `${state.message}（已进行 ${elapsedSec} 秒${state.progressPercent != null ? `，${state.progressPercent}%` : ""}）`
+        : `正在安装中...（已进行 ${elapsedSec} 秒）`,
       model: model.name,
       dim: model.dim,
       label: model.label,
@@ -787,24 +806,42 @@ export async function resetInstallState(): Promise<void> {
 /** 安装当前生效的本地向量模型（sentence-transformers + 模型文件） */
 export async function installEmbed(onProgress: (msg: string, percent?: number) => void): Promise<void> {
   if (activeInstallPromise) return activeInstallPromise;
-  activeInstallPromise = _installEmbed(onProgress);
+  // 结束后清掉句柄：否则「installing 状态 + 无在跑任务」无法被判定为上次安装中断
+  activeInstallPromise = _installEmbed(onProgress).finally(() => {
+    activeInstallPromise = null;
+  });
   return activeInstallPromise;
 }
 
 async function _installEmbed(onProgress: (msg: string, percent?: number) => void): Promise<void> {
   installAbortFlag = false;
   const model = activeModel();
-  await writeState({ status: "installing", startedAt: Date.now(), message: `开始安装 ${model.label}...` });
-  onProgress(`开始安装 ${model.label}...`, 0);
+  const startedAt = Date.now();
+  /** 进入终态（installed / failed）后置 true：终态写盘优先级最高，report 不许再把它改回 installing */
+  let stateFinished = false;
+  /**
+   * 上报进度的同时写盘。
+   * /status 只读状态文件，如果进度只喂给前端回调不落盘，安装期间查状态永远只能看到
+   * 「开始安装 ...」那一句，用户无法判断是卡住了还是在装（本次就是被这个坑到）。
+   */
+  const report = (msg: string, percent?: number): void => {
+    onProgress(msg, percent);
+    if (stateFinished) return;
+    void writeState({ status: "installing", startedAt, message: msg, progressPercent: percent }).catch(() => {
+      /* 进度写盘失败不影响安装本身，下次进度会再写一遍 */
+    });
+  };
+  await writeState({ status: "installing", startedAt, message: `开始安装 ${model.label}...`, progressPercent: 0 });
+  report(`开始安装 ${model.label}...`, 0);
 
   try {
     // 步骤 1: 准备专用 venv（不要装进系统 Python：conda base / 受保护目录会因权限失败）
-    const venvOk = await ensureEmbedVenv((msg, percent) => onProgress(msg, percent));
+    const venvOk = await ensureEmbedVenv((msg, percent) => report(msg, percent));
     if (installAbortFlag) throw new Error("INSTALL_ABORTED");
     if (!venvOk) throw new Error(`创建/准备向量模型 venv 失败：${embedVenvDir()}`);
 
     // 步骤 2: venv 里检查 sentence-transformers，缺失则安装
-    onProgress("检查 sentence-transformers...", 30);
+    report("检查 sentence-transformers...", 30);
     const stOk = await runPythonAsync(
       ["-c", "from sentence_transformers import SentenceTransformer; print('ok')"],
       60000,
@@ -812,7 +849,7 @@ async function _installEmbed(onProgress: (msg: string, percent?: number) => void
     if (installAbortFlag) throw new Error("INSTALL_ABORTED");
 
     if (!stOk) {
-      onProgress("正在安装 sentence-transformers（含 torch，首次约数百 MB）...", 35);
+      report("正在安装 sentence-transformers（含 torch，首次约数百 MB）...", 35);
       // venv 内不需要 --break-system-packages；仍保留一次不带参数的严格形态，
       // 便于在 Debian/Ubuntu 这类把 venv 也当「外部管理」的镜像里兜底。
       const pipBase = await getPipCmd();
@@ -838,11 +875,11 @@ async function _installEmbed(onProgress: (msg: string, percent?: number) => void
       );
       if (!verifyOk) throw new Error("sentence-transformers 已安装但 import 失败，请检查 Python 环境");
     }
-    onProgress("sentence-transformers 已就绪", 40);
+    report("sentence-transformers 已就绪", 40);
 
     // 步骤 3: 下载当前生效的本地向量模型
     await fsp.mkdir(modelsDir(), { recursive: true });
-    onProgress(`正在下载 ${model.label} 模型（${model.note}）...`, 50);
+    report(`正在下载 ${model.label} 模型（${model.note}）...`, 50);
 
     // 国内网络优先走 hf-mirror 镜像（env/.env.local 已有 HF_ENDPOINT 配置）
     const hfEndpoint = String(process.env.HF_ENDPOINT || "https://hf-mirror.com").trim() || "https://hf-mirror.com";
@@ -875,7 +912,7 @@ except Exception as e:
     if (installAbortFlag) throw new Error("INSTALL_ABORTED");
     if (!dlOk) {
       // 降级：用镜像源（HF_ENDPOINT）重试
-      onProgress("主源下载失败，尝试镜像...", 60);
+      report("主源下载失败，尝试镜像...", 60);
       const altScript = dlScript.replace(
         'local_dir=dest,',
         `cache_dir=dest,`,
@@ -884,7 +921,7 @@ except Exception as e:
       const altOk = await runPythonAsync([dlScriptPath], 600000);
       if (!altOk) throw new Error("模型下载失败，请检查网络或手动放置模型到 " + modelsDir());
     }
-    onProgress("模型下载完成", 80);
+    report("模型下载完成", 80);
 
     // 验证模型
     const modelDir = await findModelDir();
@@ -893,11 +930,13 @@ except Exception as e:
     }
 
     await writeState({ status: "installed", version: model.name, message: `${model.label} 安装完成` });
-    onProgress(`安装完成！${model.label} 已就绪`, 100);
+    stateFinished = true;
+    report(`安装完成！${model.label} 已就绪`, 100);
     dlog("[m3e-small] 安装完成，模型目录:", modelDir);
   } catch (err) {
     const msg = (err as Error).message;
     await writeState({ status: "failed", lastError: msg, message: "安装失败" });
+    stateFinished = true;
     console.error("[m3e-small] 安装失败:", msg);
     throw err;
   } finally {

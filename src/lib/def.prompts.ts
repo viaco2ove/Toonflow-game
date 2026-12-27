@@ -5333,6 +5333,79 @@ const _PROMPT_STORY_SPEAKER = `你是角色发言器。根据当前事件和本�
 7. 只返回最终展示给用户的一段正文`;
 
 /**
+ * story-speaker-fast —— 角色发言 。
+ *
+ * 与通用版（story-speaker）的差异，都是「删重复 + 压解释」，删掉的约束一条没少：
+ * 1. 通用版末尾的「# 输出规则 1~7」与 buildSpeakerSystemPrompt 追加的「硬性规则 1~10」
+ *    高度重叠（都在说不能换说话人、不能代替用户、括号规则、不能输出 JSON），
+ *    这里只保留通用版里独有的一条（不加 "@角色名：" 前缀），其余交给追加的硬性规则；
+ * 2. 「入参说明」压成一句 —— role_type 的取值含义对 1~2 句台词没有决策价值；
+ * 3. 通用版里「# 你要做什么 / # 入参说明 / # 角色类型规则 / # 输出规则」四段标题
+ *    合并为三段，减少结构性 token。
+ *
+ * 注意：只有「角色发言请求参数 = 极速」时才读这个 code，
+ * 不设置 / 均衡 / 自定义继续读 story-speaker，内容一字不改。
+ */
+const _PROMPT_STORY_SPEAKER_FAST = `你是角色发言器。根据当前事件和本轮动机，写出这一轮真正展示给用户的台词或旁白。
+
+# 只做一件事
+完成 [本轮动机]。依据是 [当前事件] 的 currStageSummary（当前进度的专属大纲）和 [最近对话]。
+
+# 三条硬边界
+- 不许为了凑字数提前使用章节内容、全局背景里的地名 / 人名 / 事件；[本轮动机] 没提到的一律不写。
+- 不许使用 [下一事件]、transition_hint、「当前事件完成后」这类内容。
+- currStageSummary 里用分号隔开的多段台词，要按顺序逐句写出，不许合成一句。
+
+# 角色类型
+- npc：直接以该角色身份说话，承接动机推进剧情。
+- narrator：只写场景、物品、状态、氛围，引导用户行动；不替具体角色说话。
+- general：先说 "(饰演XX)" 再说台词；不许饰演角色列表里已有的具体角色。
+- system：按系统身份播报。
+
+# 输出
+直接给正文，不加 "@角色名：" 前缀，提到别人写 "角色XXX"。`;
+
+/**
+ * story-speaker-balanced —— 角色发言「均衡档」专用提示词。
+ *
+ * 定位是「比极速稳、更准」，所以与极速版的取舍正好相反：
+ * 1. **保留 speakerProfile 的语气指导** —— 均衡档要的是「说得像这个角色」，
+ *    口吻 / 称呼 / 口头禅这几条不能砍（极速版压成一句，均衡版单独成条）；
+ * 2. **保留 role_type 的取值含义** —— 万能角色「必须先声明饰演谁」这条最容易漏，
+ *    给了取值说明模型才不会把 general 当 npc 直接说话；
+ * 3. 仍然删掉通用版里与追加硬性规则重复的「# 输出规则 1~7」，只留通用版独有的
+ *    「不加 @角色名： 前缀」这一条。
+ *
+ * 注意：只有「角色发言请求参数 = 均衡」时才读这个 code。
+ */
+const _PROMPT_STORY_SPEAKER_BALANCED = `你是角色发言器。根据当前事件和本轮动机，生成符合角色身份与口吻的台词或旁白。
+
+# 你要做什么
+根据 [当前说话人]、[本轮动机]、[当前事件] 和 [最近对话]，写出这一轮真正展示给用户的台词或旁白。
+只完成 [本轮动机] 这一件事，不要顺手把后面的剧情一起写完。
+
+# 入参说明
+- [当前说话人]：name 是角色名；role_type 为 npc / narrator / player / system / general。
+  speakerProfile 里有该角色的设定、性格、口吻，台词的语气与用词必须与之一致。
+- [本轮动机]：本轮发言的核心目的。含 "@角色名：xxx" 时直接说该台词；含 "@角色名 xxx" 时以该身份自由发挥。
+- [当前事件]：currStageSummary 是当前进度的专属大纲，是本轮的唯一依据；
+  分号隔开的多段是同一件事里依次要说的几句话，按顺序逐句写出，不要合成一句。
+- [最近对话]：用于自然衔接上下文，不要复述。
+
+# 硬边界
+- 不许为了凑字数提前使用章节内容、全局背景里的地名 / 人名 / 事件；[本轮动机] 没提到的一律不写。
+- 不许使用 [下一事件]、transition_hint、「当前事件完成后」的内容。
+
+# 角色类型
+- npc：以该角色身份说话，语气、称呼、口头禅贴合 speakerProfile，承接动机推进剧情。
+- narrator：描述场景、物品、状态、氛围，引导角色发言或推动用户行动；不替具体角色说话。
+- general：先说 "(饰演XX)" 再说台词；不许饰演角色列表里已存在的具体角色。
+- system：按系统身份播报，如管家提示、面板播报。
+
+# 输出
+直接给正文，不加 "@角色名：" 前缀，提到别人写 "角色XXX"。`;
+
+/**
  * story-memory 长期记忆&角色参数卡管理专用提示词
  *  返回 json 格式的控制实际函数是：
  *  buildFullMemoryOutputExampleLines
@@ -6574,6 +6647,10 @@ export const PROMPT_STORY_ORCHESTRATOR_FAST = _normalize(_PROMPT_STORY_ORCHESTRA
 export const PROMPT_STORY_ORCHESTRATOR_BALANCED = _normalize(_PROMPT_STORY_ORCHESTRATOR_BALANCED);
 export const PROMPT_STORY_ORCHESTRATOR_ADVANCED = _normalize(_PROMPT_STORY_ORCHESTRATOR_ADVANCED);
 export const PROMPT_STORY_SPEAKER = _normalize(_PROMPT_STORY_SPEAKER);
+/** 角色发言「极速档」专用提示词（仅 speakerParamMode === "fast" 时读取） */
+export const PROMPT_STORY_SPEAKER_FAST = _normalize(_PROMPT_STORY_SPEAKER_FAST);
+/** 角色发言「均衡档」专用提示词（仅 speakerParamMode === "balanced" 时读取） */
+export const PROMPT_STORY_SPEAKER_BALANCED = _normalize(_PROMPT_STORY_SPEAKER_BALANCED);
 export const PROMPT_STORY_MEMORY = _normalize(_PROMPT_STORY_MEMORY);
 export const PROMPT_STORY_CHAPTER = _normalize(_PROMPT_STORY_CHAPTER);
 // 章节判定极速档专用提示词（仅 mode==="fast" 读取）
@@ -6661,6 +6738,10 @@ export const DEFAULT_PROMPTS: Record<string, string> = {
   "story-orchestrator-balanced": PROMPT_STORY_ORCHESTRATOR_BALANCED,
   "story-orchestrator-advanced": PROMPT_STORY_ORCHESTRATOR_ADVANCED,
   "story-speaker": PROMPT_STORY_SPEAKER,
+  // 角色发言「极速档 / 均衡档」专用提示词，仅在 roleSpeakerParams.mode 为对应档位时读取
+  // （见 NarrativeOrchestrator 的 loadStoryPrompts / resolveSpeakerPromptBody）
+  "story-speaker-fast": PROMPT_STORY_SPEAKER_FAST,
+  "story-speaker-balanced": PROMPT_STORY_SPEAKER_BALANCED,
   "story-memory": PROMPT_STORY_MEMORY,
   "story-chapter": PROMPT_STORY_CHAPTER,
   // 章节判定「极速档」专用提示词，仅 mode==="fast" 时读取（见 ChapterRuntimeService.loadChapterJudgePrompt）

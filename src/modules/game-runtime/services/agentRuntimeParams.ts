@@ -20,9 +20,31 @@ import {
   resolveAgentRequestParams,
   type OrchestrationAgentKey,
   type ResolvedAgentRequestParams,
+  type StoryAgentParamMode,
   type StoryIntentAnalysisTiming,
   type StoryRuntimeSettings,
 } from "@/lib/storyRuntimeSettings";
+
+/**
+ * ★ 「接口超时覆盖」所需的最小参数形状。
+ *
+ * 编排 Agent（ResolvedAgentRequestParams）与角色发言（ResolvedSpeakerRequestParams）
+ * 都满足这个形状，所以超时覆盖逻辑可以共用同一份实现，不必复制两套。
+ */
+export interface AgentTimeoutOverride {
+  /** 当前参数模式（决定 custom 档没填超时要不要清掉公共组注入的值） */
+  mode: StoryAgentParamMode;
+  /** 接口超时秒数（null / 0 = 不覆盖） */
+  speedTimeoutSeconds: number | null;
+}
+
+/**
+ * 解析失败重试次数所需的最小参数形状（同上，供角色发言复用）。
+ */
+export interface AgentMaxRetriesOverride {
+  /** 失败重试次数（null = 沿用调用点原值） */
+  speedMaxRetries: number | null;
+}
 
 /**
  * 读取某个编排 Agent 最终生效的「上下文与接口速度」参数。
@@ -56,7 +78,7 @@ export async function resolveAgentParams(
  */
 export function applyAgentTimeout(
   config: Record<string, unknown> | null | undefined,
-  resolved: ResolvedAgentRequestParams,
+  resolved: AgentTimeoutOverride,
 ): Record<string, unknown> | null | undefined {
   if (!config) return config;
   const timeoutSeconds = Number(resolved?.speedTimeoutSeconds ?? 0);
@@ -85,7 +107,7 @@ export function applyAgentTimeout(
  * @param fallback 调用点原本写死的重试次数
  */
 export function resolveAgentMaxRetries(
-  resolved: ResolvedAgentRequestParams,
+  resolved: AgentMaxRetriesOverride,
   fallback: number,
 ): number {
   const value = resolved?.speedMaxRetries;

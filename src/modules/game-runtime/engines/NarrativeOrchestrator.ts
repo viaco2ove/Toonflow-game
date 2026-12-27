@@ -58,7 +58,8 @@ import {
 import {
   resolveSpeakerModeDecision,
 } from "@/modules/game-runtime/engines/SpeakerRouteEngine";
-import { getStoryRuntimeSettings, resolveAgentRequestParams, resolvePublicContextSpeed } from "@/lib/storyRuntimeSettings";
+import { getStoryRuntimeSettings, resolveAgentRequestParams, resolvePublicContextSpeed, resolveSpeakerRequestParams } from "@/lib/storyRuntimeSettings";
+import type { StoryAgentParamMode } from "@/lib/storyRuntimeSettings";
 import { applyAgentTimeout, resolveAgentMaxRetries, resolveAgentWorldBookBudget } from "@/modules/game-runtime/services/agentRuntimeParams";
 import { recordAgentDiagnostic } from "@/modules/game-runtime/services/agentDiagnostics";
 import { DebugLogUtil } from "@/utils/debugLogUtil";
@@ -2466,6 +2467,8 @@ function logSpeakerPromptStats(input: {
   compactMode: boolean;
   speakerMode: string;
   speakerModelKey: string;
+  /** 角色发言请求参数模式（unset / fast / balanced / custom），便于按档位对比体积与耗时 */
+  speakerParamMode?: string;
   runtime: NarrativeRuntimeMeta;
   systemPrompt: string;
   userPrompt: string;
@@ -2511,7 +2514,7 @@ function logSpeakerPromptStats(input: {
     runtimeLog.error = formatRuntimeErrorMessage(input.runtimeError);
   }
   DebugLogUtil.log("story:streamlines:runtime", JSON.stringify(runtimeLog));
-  DebugLogUtil.log("story:streamlines:stats", `speaker_mode=${input.speakerMode} speaker_model_key=${input.speakerModelKey} request_chars=${totalPromptChars} estimated_tokens=${totalPromptTokens} system_chars=${input.systemPrompt.length} user_chars=${input.userPrompt.length} build_ms=${Number(input.timing?.buildMs || 0)} invoke_ms=${Number(input.timing?.invokeMs || 0)} total_ms=${Number(input.timing?.totalMs || 0)}`);
+  DebugLogUtil.log("story:streamlines:stats", `speaker_mode=${input.speakerMode} speaker_param_mode=${input.speakerParamMode || "unset"} speaker_model_key=${input.speakerModelKey} request_chars=${totalPromptChars} estimated_tokens=${totalPromptTokens} system_chars=${input.systemPrompt.length} user_chars=${input.userPrompt.length} build_ms=${Number(input.timing?.buildMs || 0)} invoke_ms=${Number(input.timing?.invokeMs || 0)} total_ms=${Number(input.timing?.totalMs || 0)}`);
   if (input.tokenUsage) {
     DebugLogUtil.log("story:streamlines:stats", `actual_input_tokens=${input.tokenUsage.inputTokens || 0} actual_output_tokens=${input.tokenUsage.outputTokens || 0} actual_reasoning_tokens=${input.tokenUsage.reasoningTokens || 0}`);
   }
@@ -2725,16 +2728,28 @@ function buildSpeakerWorldLines(payload: {
   ];
 }
 
-// 构造角色发言提示词里的章节区块，统一章节标题和提示字段输出。
+/**
+ * 构造角色发言提示词里的章节区块，统一章节标题和提示字段输出。
+ *
+ * @param trimEcho 极速 / 均衡档：当「章节内容」以章节标题开头时丢掉章节内容
+ *   （标题已单独输出，这一行只是标题的回声；实测平均省 18 字，且不损信息）
+ */
 function buildSpeakerChapterLines(payload: {
   chapterTitle: string;
   chapterContentHint?: string;
   chapterEndingConditionHint?: string;
+  trimEcho?: boolean;
 }): string[] {
+  const title = payload.chapterTitle || "未命名章节";
+  const contentHint = payload.chapterContentHint || "";
+  // 内容以标题打头 → 这行只是标题的重复，裁剪档位下直接不输出
+  const contentIsEcho = payload.trimEcho === true
+    && Boolean(contentHint)
+    && contentHint.trim().startsWith(title.trim());
   return [
     "[章节]",
-    `标题: ${payload.chapterTitle || "未命名章节"}`,
-    payload.chapterContentHint ? `章节内容: ${payload.chapterContentHint}` : "",
+    `标题: ${title}`,
+    contentHint && !contentIsEcho ? `章节内容: ${contentHint}` : "",
     payload.chapterEndingConditionHint ? `章节结束条件: ${payload.chapterEndingConditionHint}` : "",
   ];
 }
@@ -2749,13 +2764,60 @@ function buildSpeakerPhaseLines(payload: {
   ];
 }
 
-// 构造角色发言提示词里的说话人区块，统一说话人名称、类型和画像描述。
+/**
+ * [其他角色关键信息] 的档位选项。
+ *
+ * 全部为默认值时（不设置 / 自定义档），输出与改动前逐字节一致：
+ * 只排除用户卡与说话人自身，取前 8 条，不剔除任何类型。
+ */
+interface SpeakerOtherRoleOptions {
+  /** 条数上限（默认 8，与历史上硬编码的 .slice(0, 8) 一致） */
+  keyInfoLimit?: number;
+  /** 是否剔除旁白条目（旁白的 role_key_information 是世界核心规则，与 [原始全局背景] 重复） */
+  excludeNarrator?: boolean;
+  /** 是否剔除万能代演位（某女子 / 某男子 / 万能角色模板） */
+  excludeGeneric?: boolean;
+  /** 超出条数上限的部分是否降级成「名字：一句话」（而不是直接丢掉） */
+  degradeExtra?: boolean;
+}
+
+/**
+ * 判断一条「其他角色」是否万能代演位。
+ *
+ * 命中条件（任一）：
+ * - 角色名形如「某女子 / 某男子 / 某人」（编排器给泛用 NPC 的占位命名）；
+ * - 关键信息里出现「万能 / 代演 / 泛用」这类模板描述。
+ *
+ * 用途：极速档剔除这类与本轮具体台词无关的模板条目。
+ */
+function isGenericStandInRole(name: string, keyInfo: string): boolean {
+  if (/^某[男女]子?$/.test(normalizeScalarText(name))) return true;
+  return /万能|代演|泛用/.test(normalizeScalarText(keyInfo));
+}
+
+/**
+ * 把一条「名字：很长一段关键信息」降级成「名字：第一个分句前 30 字」。
+ *
+ * 用途：极速档超出条数上限的角色只保留「是谁」，不保留完整档案。
+ */
+function degradeOtherRoleLine(line: string): string {
+  const index = line.indexOf("：");
+  if (index <= 0) return line;
+  const name = line.slice(0, index);
+  const firstClause = line.slice(index + 1).split(/[；;。]/)[0].slice(0, 30);
+  return firstClause ? `${name}：${firstClause}` : `${name}：`;
+}
+
 function buildSpeakerIdentityLines(payload: {
   speakerName: string;
   speakerRoleType: string;
   speakerProfile: string;
   /** 角色卡快照列表（MemoryRoleCardSnapshot：roleName/roleType 在外层，属性在 card 里） */
   roleCardSnapshots: JsonRecord[];
+  /** 其他角色区块的档位选项（不传 = 改动前行为） */
+  otherRoleOptions?: SpeakerOtherRoleOptions;
+  /** 是否把用户参数卡精简到「台词用得上」的字段 */
+  slimPlayerCard?: boolean;
 }): string[] {
   // 把 MemoryRoleCardSnapshot { roleId, roleName, roleType, card } 解出渲染用的名字和属性卡
   const snapshots = payload.roleCardSnapshots.map((item) => {
@@ -2769,19 +2831,39 @@ function buildSpeakerIdentityLines(payload: {
 
   // 用户动态卡：固定取 player 类型那张，不管说话人是谁
   const playerSnapshot = snapshots.find((item) => item.roleType === "player") ?? null;
-  const playerCardLine = playerSnapshot
+  const playerCardRaw = playerSnapshot
     ? (summarizeParameterCardText({ ...playerSnapshot.card, name: playerSnapshot.name }) || "无")
     : "无";
+  // 极速档：只留台词会引用的字段（姓名 / 关键信息 / 性格 / 技能 / 物品 / 等级称号…）
+  const playerCardLine = payload.slimPlayerCard ? slimPlayerCardText(playerCardRaw) : playerCardRaw;
 
-  // 其他角色关键信息：排除用户卡（已单独渲染）和说话人自身，只保留有关键信息的，最多 8 条
-  const otherRoleLines = snapshots
+  const options = payload.otherRoleOptions || {};
+  const keyInfoLimit = Math.max(0, Math.round(Number(options.keyInfoLimit ?? 8)));
+  // 其他角色关键信息：排除用户卡（已单独渲染）和说话人自身，只保留有关键信息的
+  const otherRoleCandidates = snapshots
     .filter((item) => item.roleType !== "player" && item.name !== payload.speakerName)
-    .map((item) => {
-      const keyInfo = normalizeScalarText(item.card.role_key_information || item.card.information);
-      return keyInfo ? `${item.name || "未命名角色"}：${keyInfo}` : "";
-    })
-    .filter(Boolean)
-    .slice(0, 8);
+    // 极速档：旁白不是「其他角色」，其关键信息是世界核心规则（与 [原始全局背景] 重复）
+    .filter((item) => !(options.excludeNarrator && item.roleType === "narrator"))
+    .map((item) => ({
+      name: item.name || "未命名角色",
+      keyInfo: normalizeScalarText(item.card.role_key_information || item.card.information),
+    }))
+    .filter((item) => Boolean(item.keyInfo))
+    // 极速档：泛用代演位与本轮具体台词无关
+    .filter((item) => !(options.excludeGeneric && isGenericStandInRole(item.name, item.keyInfo)));
+
+  // 极速档：前 N 条给完整信息，其余降级成一句话（而不是整条丢掉），硬上限 12 条防爆量
+  const otherRoleLines = options.degradeExtra
+    ? otherRoleCandidates
+      .slice(0, Math.max(keyInfoLimit, 12))
+      .map((item, index) => (
+        index < keyInfoLimit
+          ? `${item.name}：${item.keyInfo}`
+          : degradeOtherRoleLine(`${item.name}：${item.keyInfo}`)
+      ))
+    : otherRoleCandidates
+      .map((item) => `${item.name}：${item.keyInfo}`)
+      .slice(0, keyInfoLimit);
 
   return [
     "[用户信息]",
@@ -3163,12 +3245,35 @@ function buildSpeakerUserPrompt(payload: {
   memorySummary: string;
   // ★ P1: 角色专属记忆（t_role_memory 按说话人过滤后渲染好的行）
   roleSpecificMemories?: string[];
+  /**
+   * 档位化输出选项（由 buildSpeakerPromptTuning 生成）。
+   * 不传 = 改动前的完整输出，逐字节一致。
+   */
+  tuning?: SpeakerUserPromptTuning;
 }): string {
-  const worldLines = buildSpeakerWorldLines(payload);
-  const chapterLines = buildSpeakerChapterLines(payload);
-  const phaseLines = buildSpeakerPhaseLines(payload);
-  const currentEventLines = buildSpeakerCurrentEventLines(payload);
-  const nextEventLines = buildSpeakerNextEventLines(payload);
+  // 不传 tuning 时退化成「全部关闭 + 上限 8」，即改动前行为
+  const tuning = payload.tuning ?? buildSpeakerPromptTuning("unset", 8);
+  // facts 内嵌去重只影响本函数渲染的两个事件区块，不改调用方传进来的数组
+  const blockPayload = tuning.dedupeFactSubstrings
+    ? {
+      ...payload,
+      currentEventFacts: dedupeSubstringTextList(payload.currentEventFacts),
+      nextEventFacts: dedupeSubstringTextList(payload.nextEventFacts),
+    }
+    : payload;
+  const worldLines = buildSpeakerWorldLines(blockPayload);
+  const chapterLines = buildSpeakerChapterLines({
+    chapterTitle: blockPayload.chapterTitle,
+    chapterContentHint: blockPayload.chapterContentHint,
+    chapterEndingConditionHint: blockPayload.chapterEndingConditionHint,
+    trimEcho: tuning.trimChapterEcho,
+  });
+  const phaseLines = buildSpeakerPhaseLines(blockPayload);
+  const currentEventLines = buildSpeakerCurrentEventLines(blockPayload);
+  // 极速 / 均衡档：[下一事件] 与 [当前事件] 六项完全相同时整块不输出
+  // （根因见 isNextEventRedundant 注释：当前事件已完成时两块是同一份数据）
+  const nextEventRedundant = tuning.dedupeIdenticalNextEvent && isNextEventRedundant(blockPayload);
+  const nextEventLines = nextEventRedundant ? [] : buildSpeakerNextEventLines(blockPayload);
   const speakerIdentityLines = buildSpeakerIdentityLines({
     speakerName: payload.speakerName,
     speakerRoleType: payload.speakerRoleType,
@@ -3176,9 +3281,29 @@ function buildSpeakerUserPrompt(payload: {
     // MemoryRoleCardSnapshot 格式：{ roleId, roleName, roleType, card }
     // npcCards 由上方构建时填入（player/narrator/npc/system/general 五类全部在内）
     roleCardSnapshots: payload.npcCards as JsonRecord[],
+    otherRoleOptions: {
+      keyInfoLimit: tuning.otherRoleKeyInfoLimit,
+      excludeNarrator: tuning.excludeNarratorFromOtherRoles,
+      excludeGeneric: tuning.excludeGenericOtherRoles,
+      degradeExtra: tuning.degradeExtraOtherRoles,
+    },
+    slimPlayerCard: tuning.slimPlayerCard,
   });
   const visibleRolesText = payload.otherRoles.length ? payload.otherRoles.join("、") : "无";
   const taskContextLines = payload.taskContext ? buildTaskContextLines(payload.taskContext) : [];
+  const recentDialogueText = tuning.dialogueStyle === "compact"
+    ? stringifyRecentDialogueCompact(payload.recentDialogue)
+    : tuning.dialogueStyle === "balanced"
+      ? stringifyRecentDialogueBalanced(payload.recentDialogue)
+      : stringifyRecentDialogue(payload.recentDialogue);
+  // 紧凑档已不是 JSON 数组，标题同步去掉「(JSON数组)」避免误导模型
+  const recentDialogueHeader = tuning.dialogueStyle === "json" ? "[最近对话(JSON数组)]" : "[最近对话]";
+
+  /**
+   * 只有在「裁剪档位」且内容为空时才整块跳过；否则照旧输出兜底值。
+   * 目的：极速档不输出一堆「无」，但绝不因为裁块而丢掉非空信息。
+   */
+  const keepBlock = (value: string): boolean => !(tuning.dropEmptyBlocks && !normalizeScalarText(value).length);
 
   DebugLogUtil.log("story:memory:runtime", "buildSpeakerUserPrompt", JSON.stringify({
     worldGlobalBackground: payload.worldGlobalBackground || "无",
@@ -3188,16 +3313,19 @@ function buildSpeakerUserPrompt(payload: {
     memoryFactsCount: payload.memoryFacts.length,
     memoryFactsSample: payload.memoryFacts.slice(0, 2),
     memorySummary: payload.memorySummary || "无",
+    // 档位化输出：记录本次裁剪结果，便于对比不同档位的实际体积
+    dialogueStyle: tuning.dialogueStyle,
+    nextEventRedundant,
   }));
   return [
     ...worldLines,
     "",
-    "[原始全局背景]",
-    payload.worldGlobalBackground || "无",
-    "",
-    "[动态全局背景]",
-    payload.dynamicWorldGlobalBackground || "无",
-    "",
+    ...(keepBlock(payload.worldGlobalBackground)
+      ? ["[原始全局背景]", payload.worldGlobalBackground || "无", ""]
+      : []),
+    ...(keepBlock(payload.dynamicWorldGlobalBackground || "")
+      ? ["[动态全局背景]", payload.dynamicWorldGlobalBackground || "无", ""]
+      : []),
     // ★ 阶段2:本轮匹配的世界书条目（地点/世界设定等静态知识），供发言器参考
     ...(payload.worldContext && payload.worldContext.worldKnowledge.length
       ? ["[世界知识]", payload.worldContext.worldKnowledge.join("\n\n"), ""]
@@ -3211,17 +3339,13 @@ function buildSpeakerUserPrompt(payload: {
     "[当前事件]",
     ...currentEventLines,
     "",
-    "[下一事件]",
-    ...nextEventLines,
-    "",
+    ...(nextEventRedundant ? [] : ["[下一事件]", ...nextEventLines, ""]),
     ...speakerIdentityLines,
     "",
     "[本轮动机]",
     payload.motive,
     "",
-    "[剧情摘要]",
-    payload.storyState || "暂无额外摘要",
-    "",
+    ...(keepBlock(payload.storyState) ? ["[剧情摘要]", payload.storyState || "暂无额外摘要", ""] : []),
     // ★ P0: 记忆事实注入发言器——SessionMemoryWorker 每 30s 写，发言器开口前必翻
     ...(payload.memoryFacts.length
       ? ["[角色记忆事实]", payload.memoryFacts.join("；") + "。", ""]
@@ -3233,15 +3357,11 @@ function buildSpeakerUserPrompt(payload: {
     ...(payload.roleSpecificMemories?.length
       ? ["[角色专属记忆]", ...payload.roleSpecificMemories, ""]
       : []),
-    "[最近对话(JSON数组)]",
-    stringifyRecentDialogue(payload.recentDialogue),
+    recentDialogueHeader,
+    recentDialogueText,
     "",
-    "[用户最近输入]",
-    payload.latestPlayerMessage || "无",
-    "",
-    "[其他可见角色]",
-    visibleRolesText,
-    "",
+    ...(keepBlock(payload.latestPlayerMessage) ? ["[用户最近输入]", payload.latestPlayerMessage || "无", ""] : []),
+    ...(tuning.dropEmptyBlocks && !payload.otherRoles.length ? [] : ["[其他可见角色]", visibleRolesText, ""]),
     "[输出要求]",
     "直接输出本轮真正展示给用户的一段正文，不要 JSON，不要字段名，不要代码块。",
   ].filter(Boolean).join("\n");
@@ -4105,6 +4225,216 @@ function stringifyRecentDialogue(turns: RecentDialogueTurn[]): string {
   return JSON.stringify(turns, null, 2);
 }
 
+/**
+ * 角色发言极速档的最近对话序列化：`角色：内容` 每行一条。
+ *
+ * 与 stringifyRecentDialogue 的差别：去掉 JSON 缩进与 eventType / eventIndex / stageIndex。
+ * 实测 7 份抓包平均可省 296 字；角色名（用户 / 旁白 / 褚澈）已足够区分谁在说话。
+ *
+ * 注意：**不改** stringifyRecentDialogue 本身 —— 它有 7 个调用点，其余链路必须保持原样。
+ */
+function stringifyRecentDialogueCompact(turns: RecentDialogueTurn[]): string {
+  if (!Array.isArray(turns) || !turns.length) {
+    return "[]";
+  }
+  return turns
+    .map((turn) => `${normalizeScalarText(turn.role) || "旁白"}：${String(turn.content || "")}`)
+    .join("\n");
+}
+
+/**
+ * 角色发言均衡档的最近对话序列化：`角色 [事件类型#事件序号.阶段序号] 内容`。
+ *
+ * 与极速档的差别：**保留** eventType / eventIndex / stageIndex 三个结构字段。
+ * 它们告诉模型「这句是用户输入还是编排回复、属于哪个事件哪一步」，
+ * 对判断承接关系有用；均衡档不砍信息，只去掉 JSON 语法开销（实测平均省 250 字）。
+ */
+function stringifyRecentDialogueBalanced(turns: RecentDialogueTurn[]): string {
+  if (!Array.isArray(turns) || !turns.length) {
+    return "[]";
+  }
+  return turns
+    .map((turn) => {
+      const meta = [turn.eventType || "", turn.eventIndex ?? "", turn.stageIndex ?? ""].join("#");
+      return `${normalizeScalarText(turn.role) || "旁白"} [${meta}] ${String(turn.content || "")}`;
+    })
+    .join("\n");
+}
+
+/**
+ * 角色发言「极速档」精简用户参数卡时丢弃的字段。
+ *
+ * 判断依据：这些字段对「说一句 40~80 字的台词」没有决策价值
+ * （外貌 / 音色 / 血量 / 金钱 / 经验值…），而姓名、关键信息、性格、技能、物品、
+ * 等级称号会直接影响台词内容，必须保留。
+ */
+const SPEAKER_PLAYER_CARD_DROP_KEYS = new Set([
+  "设定摘要",
+  "外貌",
+  "音色",
+  "装备",
+  "经验值",
+  "下一级所需经验",
+  "血量",
+  "蓝量",
+  "金钱",
+  "其他",
+]);
+
+/**
+ * 把用户参数卡（`key:value|key:value|…` 形式）精简到「台词用得上」的字段。
+ *
+ * 只按 `|` 切分并比对键名，值里的标点不受影响；没有冒号的片段视为上一个值的延续，原样保留。
+ *
+ * @param text summarizeParameterCardText 的输出
+ */
+function slimPlayerCardText(text: string): string {
+  const value = String(text || "");
+  if (!value || value === "无") return value;
+  const kept: string[] = [];
+  for (const segment of value.split("|")) {
+    const index = segment.indexOf(":");
+    const key = index > 0 ? segment.slice(0, index).trim() : "";
+    if (key && SPEAKER_PLAYER_CARD_DROP_KEYS.has(key)) continue;
+    kept.push(segment);
+  }
+  return kept.join("|");
+}
+
+/**
+ * 去掉列表中「被同列表另一项完整包含」的短项。
+ *
+ * 场景：事件 facts 里常出现「结束条件：查看（破损）手弩」与
+ * 「当前事件完成后应进入结束条件检查：结束条件：查看（破损）手弩」两条，
+ * 后者已完整包含前者，前者是纯重复。
+ */
+function dedupeSubstringTextList(list: string[]): string[] {
+  const items = (Array.isArray(list) ? list : [])
+    .map((item) => normalizeScalarText(item))
+    .filter(Boolean);
+  return items.filter((item, index) => !items.some((other, otherIndex) => (
+    otherIndex !== index && other.length > item.length && other.includes(item)
+  )));
+}
+
+/**
+ * 角色发言提示词的「档位化输出选项」。
+ *
+ * 全部为默认值（不设置 / 自定义档）时，buildSpeakerUserPrompt 的输出与改动前逐字节一致。
+ */
+interface SpeakerUserPromptTuning {
+  /** 最近对话序列化风格：json（改动前）/ compact（极速）/ balanced（均衡） */
+  dialogueStyle: "json" | "compact" | "balanced";
+  /** 值为空的段落是否整块跳过（默认 false：输出「无」） */
+  dropEmptyBlocks: boolean;
+  /** [当前事件] 与 [下一事件] 六项完全相同时，是否删掉整块 [下一事件] */
+  dedupeIdenticalNextEvent: boolean;
+  /** [其他角色关键信息] 条数上限 */
+  otherRoleKeyInfoLimit: number;
+  /** [其他角色关键信息] 是否剔除旁白条目 */
+  excludeNarratorFromOtherRoles: boolean;
+  /** [其他角色关键信息] 是否剔除万能代演位 */
+  excludeGenericOtherRoles: boolean;
+  /** [其他角色关键信息] 超出上限的部分是否降级成一句话 */
+  degradeExtraOtherRoles: boolean;
+  /** [用户信息] 是否精简到台词相关字段 */
+  slimPlayerCard: boolean;
+  /** [章节] 是否去掉与标题重复的章节内容 */
+  trimChapterEcho: boolean;
+  /** facts 是否做内嵌子串去重 */
+  dedupeFactSubstrings: boolean;
+}
+
+/**
+ * 按「角色发言请求参数」的档位生成提示词输出选项。
+ *
+ * 隔离原则：
+ * - unset / custom → 全部关闭，只应用 keyInfoLimit（unset 时它是 8，与改动前一致）；
+ * - fast → 开启全部「删纯冗余 + 压缩」项；
+ * - balanced → 只开启「删纯冗余」项，不压缩角色档案与用户参数卡（见均衡档设计文档 §零）。
+ *
+ * @param mode 角色发言参数模式
+ * @param otherRoleKeyInfoLimit [其他角色关键信息] 条数上限（来自参数解析结果）
+ */
+function buildSpeakerPromptTuning(
+  mode: StoryAgentParamMode,
+  otherRoleKeyInfoLimit: number,
+): SpeakerUserPromptTuning {
+  const base: SpeakerUserPromptTuning = {
+    dialogueStyle: "json",
+    dropEmptyBlocks: false,
+    dedupeIdenticalNextEvent: false,
+    otherRoleKeyInfoLimit,
+    excludeNarratorFromOtherRoles: false,
+    excludeGenericOtherRoles: false,
+    degradeExtraOtherRoles: false,
+    slimPlayerCard: false,
+    trimChapterEcho: false,
+    dedupeFactSubstrings: false,
+  };
+  if (mode === "fast") {
+    return {
+      ...base,
+      dialogueStyle: "compact",
+      dropEmptyBlocks: true,
+      dedupeIdenticalNextEvent: true,
+      excludeNarratorFromOtherRoles: true,
+      excludeGenericOtherRoles: true,
+      degradeExtraOtherRoles: true,
+      slimPlayerCard: true,
+      trimChapterEcho: true,
+      dedupeFactSubstrings: true,
+    };
+  }
+  if (mode === "balanced") {
+    return {
+      ...base,
+      dialogueStyle: "balanced",
+      dropEmptyBlocks: true,
+      dedupeIdenticalNextEvent: true,
+      excludeNarratorFromOtherRoles: true,
+      trimChapterEcho: true,
+      dedupeFactSubstrings: true,
+    };
+  }
+  return base;
+}
+
+/**
+ * 判断 [下一事件] 是否与 [当前事件] 完全重复。
+ *
+ * 根因（NarrativeOrchestrator 计算 promptCurrentEvent* 的那段）：
+ * 当前事件「已完成」且存在下一事件时，[当前事件] 的 index / kind / flow / status /
+ * summary / facts 六项**全部被替换成 nextEventHint 的值**，于是两块必然相同。
+ *
+ * 只有六项逐一相等才判重复 —— 事件进行中时 [下一事件] 有独立的推进价值，必须保留。
+ */
+function isNextEventRedundant(payload: {
+  currentEventIndex: number;
+  currentEventKind: string;
+  currentEventFlowType?: string;
+  currentEventStatus?: string;
+  currentEventSummary: string;
+  currentEventFacts: string[];
+  nextEventIndex?: number;
+  nextEventKind?: string;
+  nextEventFlowType?: string;
+  nextEventStatus?: string;
+  nextEventSummary?: string;
+  nextEventFacts: string[];
+}): boolean {
+  if (payload.nextEventIndex == null) return false;
+  if (Number(payload.nextEventIndex) !== Number(payload.currentEventIndex)) return false;
+  if ((payload.nextEventKind || "") !== (payload.currentEventKind || "")) return false;
+  if ((payload.nextEventFlowType || "") !== (payload.currentEventFlowType || "")) return false;
+  if ((payload.nextEventStatus || "") !== (payload.currentEventStatus || "")) return false;
+  if ((payload.nextEventSummary || "") !== (payload.currentEventSummary || "")) return false;
+  const nextFacts = (payload.nextEventFacts || []).join("；");
+  const currentFacts = (payload.currentEventFacts || []).join("；");
+  // facts 为空时不算重复，避免「两个空事件」被误判成同一件事
+  return Boolean(nextFacts) && nextFacts === currentFacts;
+}
+
 function readMemoryDeltaInput(message: RuntimeMessageInput): {
   eventIndex: number;
   eventKind: string;
@@ -4255,6 +4585,8 @@ async function loadStoryPrompts() {
     "story-orchestrator-fast",
     "story-orchestrator-balanced",
     "story-speaker",
+    "story-speaker-fast",
+    "story-speaker-balanced",
     "story-memory",
   ]);
   const legacyOrchestrator = map.get("story-orchestrator") || "";
@@ -4268,6 +4600,9 @@ async function loadStoryPrompts() {
     storyOrchestratorFast: map.get("story-orchestrator-fast") || "",
     storyOrchestratorBalanced: map.get("story-orchestrator-balanced") || "",
     storySpeaker: map.get("story-speaker") || "",
+    // ★ 角色发言极速档 / 均衡档专用提示词；读不到时留空，由 resolveSpeakerPromptBody 回退到通用版。
+    storySpeakerFast: map.get("story-speaker-fast") || "",
+    storySpeakerBalanced: map.get("story-speaker-balanced") || "",
     storyMemory: map.get("story-memory") || "",
   };
 }
@@ -4308,6 +4643,27 @@ function resolveOrchestratorPromptVariant(prompts: {
   return compactMode
     ? (prompts.storyOrchestratorCompact || prompts.storyOrchestrator || prompts.storyOrchestratorAdvanced || "")
     : (prompts.storyOrchestratorAdvanced || prompts.storyOrchestrator || prompts.storyOrchestratorCompact || "");
+}
+
+// 根据角色发言请求参数模式选择提示词正文。
+// ★ fast / balanced 优先取各档专用提示词；读不到时回落到通用 story-speaker，
+//   再没有就回落到编排师提示词（历史上就是这么兜底的），保证任何配置下都有话说。
+// - 不设置 / 自定义档：fastMode / balancedMode 都为 false，直接返回通用版，内容一字不改。
+function resolveSpeakerPromptBody(prompts: {
+  storySpeaker?: string;
+  storySpeakerFast?: string;
+  storySpeakerBalanced?: string;
+  storyOrchestrator?: string;
+}, fastMode = false, balancedMode = false): string {
+  if (fastMode) {
+    const fastPrompt = normalizeScalarText(prompts.storySpeakerFast);
+    if (fastPrompt) return fastPrompt;
+  }
+  if (balancedMode) {
+    const balancedPrompt = normalizeScalarText(prompts.storySpeakerBalanced);
+    if (balancedPrompt) return balancedPrompt;
+  }
+  return prompts.storySpeaker || prompts.storyOrchestrator || "";
 }
 
 // 根据编排出的下一事件类型推导发言器看到的下一步运行流。
@@ -4992,8 +5348,16 @@ export async function runStorySpeakerContent(input: {
   // - 「AI 提示参数-上下文与接口速度」那组参数只作用于玩家行动提示器 (play_tip)，不碰角色发言器。
   const runtimeSettings = await getStoryRuntimeSettings(input.userId);
   const resolvedParams = resolvePublicContextSpeed(runtimeSettings);
+  // ★ 角色发言独立的「请求参数」组（speakerParamMode / speakerParams）。
+  // 只在用户显式选了 fast / balanced / custom 时给出非 null 值；
+  // 不设置时所有字段为 null，下面一律回落到 resolvedParams / 程序默认，行为逐字节不变。
+  const speakerResolved = resolveSpeakerRequestParams(runtimeSettings);
   const speakerMode = routedSpeakerMode;
-  const speakerMaxRetries = Math.max(0, Number(runtimeSettings.aiMaxRetries ?? 0));
+  // 重试次数：角色发言自己的档位优先，否则沿用全局 aiMaxRetries
+  const speakerMaxRetries = resolveAgentMaxRetries(
+    speakerResolved,
+    Math.max(0, Number(runtimeSettings.aiMaxRetries ?? 0)),
+  );
   console.log("[speaker:route] mode", {
     role: normalizeScalarText(input.currentRole.name),
     roleType: sanitizeRoleType(input.currentRole.roleType),
@@ -5005,24 +5369,43 @@ export async function runStorySpeakerContent(input: {
   const useFastSpeakerPrompt = speakerMode.mode === "fast";
   const speakerModelKey = useFastSpeakerPrompt ? "storyFastSpeakerModel" : "storySpeakerModel";
   const promptAiConfig = await resolveTextStageModel(input.userId, speakerModelKey, useFastSpeakerPrompt ? "storySpeakerModel" : undefined);
+  // ★ 角色发言档位的「接口超时」覆盖（原地改 promptAiConfig.timeoutMs）。
+  //    只在档位真的给了正数秒数时才动配置：
+  //    - 不设置 / 自定义没填 → 完全不碰，ai 配置与改动前逐字节一致；
+  //    - 极速 20s / 均衡 25s 只是「别无限等」的兜底，远大于实测 5.2s 的 invoke 耗时，
+  //      不会把本来能拿到的台词判成失败（历史上压超时提速已被证伪，这里不做提速手段）。
+  const speakerTimeoutSeconds = Number(speakerResolved.speedTimeoutSeconds ?? 0);
+  if (Number.isFinite(speakerTimeoutSeconds) && speakerTimeoutSeconds > 0) {
+    applyAgentTimeout(promptAiConfig as Record<string, unknown> | null | undefined, speakerResolved);
+  }
   const compactMode = shouldUseCompactOrchestratorPayload(promptAiConfig);
   // ★ 上下文参数（提示词配置页「模型调整」标签页 → 公共上下文与接口速度）。
+  // - 优先序固定为：角色发言自己档位（speakerResolved）→ 公共组（resolvedParams）→ 程序默认；
+  // - 不设置角色发言参数时 speakerResolved 全为 null，等于完全走原来的两段逻辑，行为不变。
   // - 只有勾选了「使用公共配置」才使用公共那组值；没设置时沿用程序代码里的默认值
   //   （紧凑档 3 条 / 240 字 / 3 个角色，紧凑档世界书 800；完整档 5 条 / 520 字 / 4 个角色 / 2000 字；
   //     路由器判为快档的 NPC 走快档默认 2 条 / 180 字 / 不带其他角色）。
-  // - 没勾选「使用公共配置」时公共值一律当作没填（null），完全使用程序原始默认值，
-  //   确保各 Agent 行为与改动前一致。
   const ctxSpeakerTurns = Number(
-    resolvedParams.ctxSpeakerTurns ?? (useFastSpeakerPrompt ? 2 : compactMode ? 3 : 5),
+    speakerResolved.ctxSpeakerTurns
+      ?? resolvedParams.ctxSpeakerTurns
+      ?? (useFastSpeakerPrompt ? 2 : compactMode ? 3 : 5),
   );
   const ctxSpeakerChars = Number(
-    resolvedParams.ctxSpeakerChars ?? (useFastSpeakerPrompt ? 180 : compactMode ? 240 : 520),
+    speakerResolved.ctxSpeakerChars
+      ?? resolvedParams.ctxSpeakerChars
+      ?? (useFastSpeakerPrompt ? 180 : compactMode ? 240 : 520),
   );
   const ctxOtherRoleCount = Number(
-    resolvedParams.ctxOtherRoleCount ?? (useFastSpeakerPrompt ? 0 : compactMode ? 3 : 4),
+    speakerResolved.ctxOtherRoleCount
+      ?? resolvedParams.ctxOtherRoleCount
+      ?? (useFastSpeakerPrompt ? 0 : compactMode ? 3 : 4),
   );
+  // [其他角色关键信息] 条数上限：只属于角色发言自己的档位，不设置时固定 8（=改动前硬编码值）
+  const ctxOtherRoleKeyInfoCount = Number(speakerResolved.ctxOtherRoleKeyInfoCount ?? 8);
   const ctxWorldBookBudget = Number(
-    resolvedParams.ctxWorldBookBudget ?? (compactMode ? 800 : 2000),
+    speakerResolved.ctxWorldBookBudget
+      ?? resolvedParams.ctxWorldBookBudget
+      ?? (compactMode ? 800 : 2000),
   );
   const currentChapter = {
     title: normalizeScalarText(input.chapter?.title),
@@ -5171,6 +5554,8 @@ export async function runStorySpeakerContent(input: {
       role: normalizeScalarText(input.currentRole.name),
       speakerMode: speakerMode.mode,
       speakerModelKey,
+      // 角色发言参数模式（unset / fast / balanced / custom），排查时一眼看出走的哪套裁剪
+      speakerParamMode: speakerResolved.mode,
     },
     // 添加当前阶段信息
     currentStageIndex: chapterProgress?.stageIndex ?? 0,
@@ -5203,13 +5588,18 @@ export async function runStorySpeakerContent(input: {
     roleSpecificMemories: undefined,
   };
   const speakerRecallEnabled = readSpeakerRecallEnabled(input.state);
-  const recallBudget = !speakerRecallEnabled
-    ? ROLE_MEMORY_RECALL_MATRIX.off
-    : useFastSpeakerPrompt
-      ? ROLE_MEMORY_RECALL_MATRIX.onFast
-      : compactMode
-        ? ROLE_MEMORY_RECALL_MATRIX.onCompact
-        : ROLE_MEMORY_RECALL_MATRIX.onStandard;
+  // ★ 召回配额优先序：角色发言档位的 speakerRecallBudget → 原来的三元表达式（路由/紧凑决定）。
+  //   "off" / "onCompact" / "onStandard" 只是矩阵里不同档位，不代表关闭召回
+  //   （是否真的召回仍由会话级开关 speakerRecallEnabled 与 shouldRecallRoleMemory 决定）。
+  const recallBudget = speakerResolved.speakerRecallBudget
+    ? ROLE_MEMORY_RECALL_MATRIX[speakerResolved.speakerRecallBudget]
+    : !speakerRecallEnabled
+      ? ROLE_MEMORY_RECALL_MATRIX.off
+      : useFastSpeakerPrompt
+        ? ROLE_MEMORY_RECALL_MATRIX.onFast
+        : compactMode
+          ? ROLE_MEMORY_RECALL_MATRIX.onCompact
+          : ROLE_MEMORY_RECALL_MATRIX.onStandard;
   const shouldRecallRoleMemory = speakerRecallEnabled || (!compactMode && !useFastSpeakerPrompt);
   // 单独异步召回，避免 payload 整体 async 导致后续调用方类型错配
   if (shouldRecallRoleMemory) {
@@ -5256,14 +5646,23 @@ export async function runStorySpeakerContent(input: {
         return `【${scope}】${row.content}`;
       }).filter(Boolean);
   }
-  // 无论快路由还是标准路由，都统一使用完整版 speaker prompt。
-  // 无论快路由还是标准路由，都统一使用完整版 speaker prompt。
+  // 无论快路由还是标准路由，都统一使用完整版 speaker prompt 的结构。
   // 区别只保留在模型槽位和上下文裁剪，不再分裂成另一套缺少章节/事件信息的 prompt 结构。
+  // ★ 但「角色发言请求参数」显式选了档位时，换用该档位专属的提示词正文：
+  //   fast → story-speaker-fast，balanced → story-speaker-balanced；
+  //   unset / custom 继续用 story-speaker（内容一字未改）。读不到时逐级回退。
+  const speakerPromptBody = resolveSpeakerPromptBody(
+    prompts,
+    speakerResolved.mode === "fast",
+    speakerResolved.mode === "balanced",
+  );
+  // 档位化的提示词输出选项（删纯冗余 / 压缩格式）；unset / custom 下全部关闭
+  const speakerTuning = buildSpeakerPromptTuning(speakerResolved.mode, ctxOtherRoleKeyInfoCount);
   // ★ P4: 任务模式上下文注入 —— 任务激活时把 task 上下文喂给角色发言器
   const taskContextForPrompt = extractTaskContext(input.state);
-  const userPrompt = buildSpeakerUserPrompt({ ...payload, taskContext: taskContextForPrompt });
+  const userPrompt = buildSpeakerUserPrompt({ ...payload, taskContext: taskContextForPrompt, tuning: speakerTuning });
   const systemPrompt = buildSpeakerSystemPrompt(
-    prompts.storySpeaker || prompts.storyOrchestrator,
+    speakerPromptBody,
     useFastSpeakerPrompt || compactMode,
     taskContextForPrompt,
   );
@@ -5286,6 +5685,8 @@ export async function runStorySpeakerContent(input: {
         chapterId: Number(input.chapter?.id || 0),
         role: normalizeScalarText(input.currentRole.name),
         speakerMode: speakerMode.mode,
+        // 参数模式与路由模式是两回事：speakerMode 是自动路由判定，这里是用户选的参数档位
+        speakerParamMode: speakerResolved.mode,
         speakerRouteReason: speakerMode.reason,
       },
       messages: [
@@ -5389,6 +5790,8 @@ export async function runStorySpeakerContent(input: {
       compactMode: useFastSpeakerPrompt || compactMode,
       speakerMode: speakerMode.mode,
       speakerModelKey,
+      // 角色发言参数模式（unset / fast / balanced / custom），排查时一眼看出走的哪套裁剪
+      speakerParamMode: speakerResolved.mode,
       runtime: {
         modelKey: speakerModelKey,
         manufacturer: normalizeScalarText((promptAiConfig as any)?.manufacturer),
@@ -5425,6 +5828,8 @@ export async function runStorySpeakerContent(input: {
       compactMode: useFastSpeakerPrompt || compactMode,
       speakerMode: speakerMode.mode,
       speakerModelKey,
+      // 角色发言参数模式（unset / fast / balanced / custom），排查时一眼看出走的哪套裁剪
+      speakerParamMode: speakerResolved.mode,
       runtime: {
         modelKey: speakerModelKey,
         manufacturer: normalizeScalarText((promptAiConfig as any)?.manufacturer),

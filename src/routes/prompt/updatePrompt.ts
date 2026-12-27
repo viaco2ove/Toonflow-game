@@ -22,7 +22,12 @@ export default router.post(
       "story-orchestrator",
       "story-orchestrator-compact",
       "story-orchestrator-advanced",
+      // 极速 / 均衡档专用正文（迁移 20261227_000002 补进表里，与上面几条同权：仅管理员可改）
+      "story-orchestrator-fast",
+      "story-orchestrator-balanced",
       "story-speaker",
+      "story-speaker-fast",
+      "story-speaker-balanced",
       "story-memory",
       "story-chapter",
       "story-event-progress",

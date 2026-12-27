@@ -176,6 +176,19 @@ export interface StoryRuntimeSettings {
   orchestratorParamMode: StoryAgentParamMode;
   orchestratorParams: StoryAgentRequestParams;
   /**
+   * ★ 「角色发言请求参数」——角色发言器自己的一组参数模式与「上下文与接口速度」。
+   *
+   * 与上面四个编排 Agent 是并列的第 5 组，但不进 ORCHESTRATION_AGENT_KEYS：
+   * 它的参数字段结构与 StoryAgentRequestParams 不同（8 个字段 vs 4 个）。
+   *
+   * 取值同 StoryAgentParamMode：
+   * - unset（不设置，默认）：角色发言器继续走「公共组 ?? 程序默认」，行为与改动前逐字节一致；
+   * - fast / balanced：内置档位（见 SPEAKER_PRESET_FAST / SPEAKER_PRESET_BALANCED）；
+   * - custom：完全由用户填的值决定。
+   */
+  speakerParamMode: StoryAgentParamMode;
+  speakerParams: StorySpeakerRequestParams;
+  /**
    * ★ 「中间 agent 异常静默」开关（默认 false = 不静默）。
    *
    * 默认不静默：事件进度 / 编排阶段意图分析 / 章节判定 / 编排师 任一环节出问题，
@@ -218,6 +231,8 @@ const DEFAULT_STORY_RUNTIME_SETTINGS: StoryRuntimeSettings = {
   chapterJudgeParams: createDefaultAgentRequestParams(),
   orchestratorParamMode: "unset",
   orchestratorParams: createDefaultAgentRequestParams(),
+  speakerParamMode: "unset",
+  speakerParams: createDefaultSpeakerRequestParams(),
   silentAgentErrors: false,
 };
 
@@ -350,6 +365,220 @@ function normalizeAgentRequestParams(input: unknown): StoryAgentRequestParams {
     ctxRecentTurns: normalizeIntRange(raw.ctxRecentTurns, 1, 50),
     speedTimeoutSeconds: normalizeIntRange(raw.speedTimeoutSeconds, 0, 600),
     speedMaxRetries: normalizeMaxRetries(raw.speedMaxRetries),
+  };
+}
+
+/**
+ * ★ 角色发言「深度回忆」召回预算档位。
+ *
+ * 直接对应 RoleMemoryService 的 ROLE_MEMORY_RECALL_MATRIX 的三个键：
+ * - off：矩阵最小档（3 条 / 200 字 / 候选 500）
+ * - onCompact：紧凑档（3 条 / 200 字 / 候选 400）
+ * - onStandard：标准档（5 条 / 300 字 / 候选 500）
+ *
+ * 注意：这里的 off **不是「关闭召回」**。是否召回由会话级开关
+ * state.vars.speakerRecall.enabled 决定（见 NarrativeOrchestrator.readSpeakerRecallEnabled），
+ * 本参数只决定「召回多少」，不参与开关判定 —— 避免「设置页关掉就等于把会话开关也关了」
+ * 这种跨层覆盖。
+ */
+export type StorySpeakerRecallBudget = "off" | "onCompact" | "onStandard";
+
+/**
+ * ★「角色发言请求参数」——角色发言器自己的一组「上下文与接口速度」。
+ *
+ * 为什么不复用 StoryAgentRequestParams：
+ * 1. 角色发言的最近对话是「条数 + 字符上限」双控（ctxSpeakerTurns + ctxSpeakerChars），
+ *    单个 ctxRecentTurns 表达不了；
+ * 2. 多出两项角色发言独有的能力：ctxOtherRoleKeyInfoCount（把历史上硬编码的
+ *    `.slice(0, 8)` 变成可配）、speakerRecallBudget（召回预算档位）；
+ * 3. 少一个 ctxRecentTurns（用 ctxSpeakerTurns 代替）。
+ *
+ * 全部字段为 null 表示「沿用程序代码里的原始默认值」，保证「不设置」档逐字节不变。
+ */
+export interface StorySpeakerRequestParams {
+  /** 带进 prompt 的最近对话条数（null = 沿用程序默认） */
+  ctxSpeakerTurns: number | null;
+  /** 最近对话总字符上限（null = 沿用程序默认） */
+  ctxSpeakerChars: number | null;
+  /** [其他可见角色] 条数上限（null = 沿用程序默认） */
+  ctxOtherRoleCount: number | null;
+  /** [其他角色关键信息] 条数上限（null = 沿用程序默认 8） */
+  ctxOtherRoleKeyInfoCount: number | null;
+  /** 世界书注入预算（null = 沿用程序默认） */
+  ctxWorldBookBudget: number | null;
+  /** 深度回忆召回预算档位（null = 沿用程序默认档位） */
+  speakerRecallBudget: StorySpeakerRecallBudget | null;
+  /** 接口超时秒数（null / 0 = 不限制） */
+  speedTimeoutSeconds: number | null;
+  /** 失败重试次数（null = 沿用调用点原值） */
+  speedMaxRetries: number | null;
+}
+
+/** 构造一份「全部未设置」的角色发言参数。 */
+function createDefaultSpeakerRequestParams(): StorySpeakerRequestParams {
+  return {
+    ctxSpeakerTurns: null,
+    ctxSpeakerChars: null,
+    ctxOtherRoleCount: null,
+    ctxOtherRoleKeyInfoCount: null,
+    ctxWorldBookBudget: null,
+    speakerRecallBudget: null,
+    speedTimeoutSeconds: null,
+    speedMaxRetries: null,
+  };
+}
+
+/**
+ * 归一化「深度回忆召回预算档位」：非法值一律回落到 null（沿用程序默认档位）。
+ */
+function normalizeSpeakerRecallBudget(input: unknown): StorySpeakerRecallBudget | null {
+  const value = String(input || "").trim();
+  if (value === "off") return "off";
+  if (value === "onCompact") return "onCompact";
+  if (value === "onStandard") return "onStandard";
+  return null;
+}
+
+/**
+ * 归一化角色发言的一组「上下文与接口速度」参数。
+ *
+ * @param input 原始值（可能是 undefined / null / 对象）
+ */
+function normalizeSpeakerRequestParams(input: unknown): StorySpeakerRequestParams {
+  const raw = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
+  return {
+    ctxSpeakerTurns: normalizeIntRange(raw.ctxSpeakerTurns, 1, 20),
+    ctxSpeakerChars: normalizeIntRange(raw.ctxSpeakerChars, 0, 8000),
+    ctxOtherRoleCount: normalizeIntRange(raw.ctxOtherRoleCount, 0, 20),
+    ctxOtherRoleKeyInfoCount: normalizeIntRange(raw.ctxOtherRoleKeyInfoCount, 0, 20),
+    ctxWorldBookBudget: normalizeIntRange(raw.ctxWorldBookBudget, 0, 20000),
+    speakerRecallBudget: normalizeSpeakerRecallBudget(raw.speakerRecallBudget),
+    speedTimeoutSeconds: normalizeIntRange(raw.speedTimeoutSeconds, 0, 600),
+    speedMaxRetries: normalizeMaxRetries(raw.speedMaxRetries),
+  };
+}
+
+/**
+ * ★ 角色发言「极速档 / 均衡档」内置参数。
+ *
+ * 与四个编排 Agent 的档位设计同源（超时不压、失败不重试），差异在于
+ * 角色发言有自己的一套裁剪语义（对话条数+字符双控、其他角色关键信息条数、召回预算）。
+ *
+ * - 极速档：上下文最紧、不带其他可见角色、其他角色关键信息只给 3 条、召回走矩阵最小档；
+ * - 均衡档：上下文取中间值、其他角色关键信息保持现状 8 条（不砍信息）、召回走紧凑档。
+ *
+ * ★ ctxWorldBookBudget 目前对角色发言器实测不生效（抓包里没有 [世界知识] 块，见设计文档 §1.3），
+ *   保留字段只是为了语义完整，不当作提速手段。
+ */
+const SPEAKER_PRESET_FAST: StorySpeakerRequestParams = {
+  ctxSpeakerTurns: 2,
+  ctxSpeakerChars: 180,
+  ctxOtherRoleCount: 0,
+  ctxOtherRoleKeyInfoCount: 3,
+  ctxWorldBookBudget: 400,
+  speakerRecallBudget: "off",
+  speedTimeoutSeconds: 20,
+  speedMaxRetries: 0,
+};
+
+const SPEAKER_PRESET_BALANCED: StorySpeakerRequestParams = {
+  ctxSpeakerTurns: 4,
+  ctxSpeakerChars: 320,
+  ctxOtherRoleCount: 3,
+  ctxOtherRoleKeyInfoCount: 8,
+  ctxWorldBookBudget: 1200,
+  speakerRecallBudget: "onCompact",
+  speedTimeoutSeconds: 25,
+  speedMaxRetries: 0,
+};
+
+/**
+ * 角色发言器最终生效的「上下文与接口速度」参数。
+ *
+ * 与 ResolvedAgentRequestParams 一样带 mode，调用方以 mode 作为唯一隔离入口；
+ * 所有字段为 null 表示「沿用程序原始默认值」。
+ */
+export interface ResolvedSpeakerRequestParams extends StorySpeakerRequestParams {
+  /** 当前参数模式（unset / fast / balanced / custom） */
+  mode: StoryAgentParamMode;
+}
+
+/**
+ * ★ 解析角色发言器最终生效的参数。
+ *
+ * 规则与 resolveAgentRequestParams 保持完全一致：
+ * - unset（不设置）：全部返回 null → 调用方继续走「公共组 ?? 程序默认」的老路径，
+ *   保证本功能新增前后角色发言逐字节不变；
+ * - fast / balanced：内置档位 + 用户在该组填的自定义值（自定义值优先）；
+ * - custom：只用用户填的值；没填的项为 null（沿用程序原始默认值）。
+ *
+ * @param settings 当前用户的运行时配置
+ */
+export function resolveSpeakerRequestParams(settings: StoryRuntimeSettings): ResolvedSpeakerRequestParams {
+  const mode = normalizeAgentParamMode(settings.speakerParamMode);
+  const custom = normalizeSpeakerRequestParams(settings.speakerParams);
+  if (mode === "unset") {
+    // 不设置 = 完全沿用改动前的行为：公共组（勾选后才生效）+ 程序默认值。
+    return { mode, ...createDefaultSpeakerRequestParams() };
+  }
+  if (mode === "fast" || mode === "balanced") {
+    const preset = mode === "fast" ? SPEAKER_PRESET_FAST : SPEAKER_PRESET_BALANCED;
+    return {
+      mode,
+      ctxSpeakerTurns: custom.ctxSpeakerTurns ?? preset.ctxSpeakerTurns,
+      ctxSpeakerChars: custom.ctxSpeakerChars ?? preset.ctxSpeakerChars,
+      ctxOtherRoleCount: custom.ctxOtherRoleCount ?? preset.ctxOtherRoleCount,
+      ctxOtherRoleKeyInfoCount: custom.ctxOtherRoleKeyInfoCount ?? preset.ctxOtherRoleKeyInfoCount,
+      ctxWorldBookBudget: custom.ctxWorldBookBudget ?? preset.ctxWorldBookBudget,
+      speakerRecallBudget: custom.speakerRecallBudget ?? preset.speakerRecallBudget,
+      speedTimeoutSeconds: custom.speedTimeoutSeconds ?? preset.speedTimeoutSeconds,
+      speedMaxRetries: custom.speedMaxRetries ?? preset.speedMaxRetries,
+    };
+  }
+  // custom：只用用户填的值，没填的项 null（沿用程序原始默认值）。
+  return { mode, ...custom };
+}
+
+/**
+ * 合并角色发言的「上下文与接口速度」参数组。
+ *
+ * 逐项合并：patch 里没给的项保留 current 的值，避免前端只提交部分字段时被清空。
+ *
+ * @param current 当前已保存的参数组
+ * @param patch 本次提交的参数组（可能是 undefined / 部分字段）
+ */
+function mergeSpeakerRequestParams(
+  current: StorySpeakerRequestParams,
+  patch: Partial<StorySpeakerRequestParams> | undefined,
+): StorySpeakerRequestParams {
+  const base = normalizeSpeakerRequestParams(current);
+  if (!patch || typeof patch !== "object") return base;
+  const raw = patch as Record<string, unknown>;
+  return {
+    ctxSpeakerTurns: raw.ctxSpeakerTurns === undefined
+      ? base.ctxSpeakerTurns
+      : normalizeIntRange(raw.ctxSpeakerTurns, 1, 20),
+    ctxSpeakerChars: raw.ctxSpeakerChars === undefined
+      ? base.ctxSpeakerChars
+      : normalizeIntRange(raw.ctxSpeakerChars, 0, 8000),
+    ctxOtherRoleCount: raw.ctxOtherRoleCount === undefined
+      ? base.ctxOtherRoleCount
+      : normalizeIntRange(raw.ctxOtherRoleCount, 0, 20),
+    ctxOtherRoleKeyInfoCount: raw.ctxOtherRoleKeyInfoCount === undefined
+      ? base.ctxOtherRoleKeyInfoCount
+      : normalizeIntRange(raw.ctxOtherRoleKeyInfoCount, 0, 20),
+    ctxWorldBookBudget: raw.ctxWorldBookBudget === undefined
+      ? base.ctxWorldBookBudget
+      : normalizeIntRange(raw.ctxWorldBookBudget, 0, 20000),
+    speakerRecallBudget: raw.speakerRecallBudget === undefined
+      ? base.speakerRecallBudget
+      : normalizeSpeakerRecallBudget(raw.speakerRecallBudget),
+    speedTimeoutSeconds: raw.speedTimeoutSeconds === undefined
+      ? base.speedTimeoutSeconds
+      : normalizeIntRange(raw.speedTimeoutSeconds, 0, 600),
+    speedMaxRetries: raw.speedMaxRetries === undefined
+      ? base.speedMaxRetries
+      : normalizeMaxRetries(raw.speedMaxRetries),
   };
 }
 
@@ -574,6 +803,8 @@ export function parseStoryRuntimeSettingsBlob(input: unknown): StoryRuntimeSetti
     chapterJudgeParams: normalizeAgentRequestParams(settings.chapterJudgeParams),
     orchestratorParamMode: normalizeAgentParamMode(settings.orchestratorParamMode),
     orchestratorParams: normalizeAgentRequestParams(settings.orchestratorParams),
+    speakerParamMode: normalizeAgentParamMode(settings.speakerParamMode),
+    speakerParams: normalizeSpeakerRequestParams(settings.speakerParams),
     // ★ 静默开关只认真正的布尔值：非布尔（字符串 / 数字等）一律视为 false（不静默），
     //   避免脏数据把「出错可见」悄悄变成「出错不可见」。
     silentAgentErrors: settings.silentAgentErrors === true,
@@ -687,6 +918,10 @@ export function mergeStoryRuntimeSettingsBlob(input: unknown, patch: Partial<Sto
       patch.orchestratorParamMode === undefined ? current.orchestratorParamMode : patch.orchestratorParamMode,
     ),
     orchestratorParams: mergeAgentRequestParams(current.orchestratorParams, patch.orchestratorParams),
+    speakerParamMode: normalizeAgentParamMode(
+      patch.speakerParamMode === undefined ? current.speakerParamMode : patch.speakerParamMode,
+    ),
+    speakerParams: mergeSpeakerRequestParams(current.speakerParams, patch.speakerParams),
     silentAgentErrors: typeof patch.silentAgentErrors === "boolean"
       ? patch.silentAgentErrors
       : current.silentAgentErrors,
