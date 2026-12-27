@@ -268,6 +268,14 @@ export async function synthesizeXiaomiMimoVoiceCloneBuffer(options: {
   referenceAudioIdentity?: string;
   referenceAudioMime?: string | null;
   format?: "wav" | "mp3" | string;
+  /**
+   * 跳过 5 分钟内存缓存与 inflight 去重，强制真实打一次上游。
+   *
+   * 用途：设置页「测试」按钮。测试文本固定，若不跳过缓存，
+   * 5 分钟内重复点测试会直接命中缓存、拿旧音频冒充"测试通过"，
+   * 换 Key 或换模型后也验证不出来。
+   */
+  bypassCache?: boolean;
 }): Promise<{ buffer: Buffer; model: string }> {
   const model = trimText(options.model) || "mimo-v2.5-tts-voiceclone";
   const text = trimText(options.text);
@@ -299,20 +307,9 @@ export async function synthesizeXiaomiMimoVoiceCloneBuffer(options: {
   // （带上上游账号指纹，避免换账号后复用旧账号生成的音频）
   const apiScope = createHash("sha1").update(trimText(options.apiKey)).digest("hex").slice(0, 8);
   const cacheKey = `${model}|${refKey}|${apiScope}|${format}|${text}`;
-  const cached = XIAOMI_CLONE_CACHE.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    console.log("[xiaomimimo clone] cache hit", { model, refKey, textLength: text.length, bufferBytes: cached.buffer.length });
-    return { buffer: cached.buffer, model };
-  }
 
-  // inflight 去重：同一缓存键的并发请求复用同一个 Promise，避免前端 retry 时多次打 API
-  const inflight = XIAOMI_CLONE_INFLIGHT.get(cacheKey);
-  if (inflight) {
-    console.log("[xiaomimimo clone] inflight hit, await existing request", { model, refKey, textLength: text.length });
-    return inflight;
-  }
-
-  const task = (async () => {
+  // 合成任务本体：既给下面的"正常缓存路径"用，也给"强制刷新"路径用
+  const runSynthesis = async () => {
     const referenceBuffer = await loadReferenceBuffer();
     const voiceData = `data:${normalizeMime(options.referenceAudioMime)};base64,${referenceBuffer.toString("base64")}`;
     const data = await postChatCompletions({
@@ -333,7 +330,29 @@ export async function synthesizeXiaomiMimoVoiceCloneBuffer(options: {
     const { buffer } = extractAudioBuffer(data);
     XIAOMI_CLONE_CACHE.set(cacheKey, { buffer, expiresAt: Date.now() + XIAOMI_CLONE_CACHE_TTL_MS });
     return { buffer, model };
-  })();
+  };
+
+  // 强制刷新（设置页测试）：不读缓存、不参与 inflight 去重，但结果仍写回缓存
+  if (options.bypassCache) {
+    console.log("[xiaomimimo clone] bypass cache, force request", { model, textLength: text.length });
+    return runSynthesis();
+  }
+
+  const cached = XIAOMI_CLONE_CACHE.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    console.log("[xiaomimimo clone] cache hit", { model, refKey, textLength: text.length, bufferBytes: cached.buffer.length });
+    return { buffer: cached.buffer, model };
+  }
+
+  // inflight 去重：同一缓存键的并发请求复用同一个 Promise，避免前端 retry 时多次打 API
+  const inflight = XIAOMI_CLONE_INFLIGHT.get(cacheKey);
+  if (inflight) {
+    console.log("[xiaomimimo clone] inflight hit, await existing request", { model, refKey, textLength: text.length });
+    return inflight;
+  }
+
+  // 正常路径：包成 Promise 放进 inflight 表，让同一缓存键的并发请求共享这一次上游调用
+  const task = runSynthesis();
   XIAOMI_CLONE_INFLIGHT.set(cacheKey, task);
   try {
     return await task;

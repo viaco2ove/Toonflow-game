@@ -160,6 +160,46 @@ export default router.post(
           outputPath: testPath,
         });
         res.status(200).send(success("MOSS-TTS-Nano 本地模型测试通过（已自动安装）"));
+      } else if (trimmedManufacturer === "xiaomimimo") {
+        /**
+         * 小米 MiMo 语音克隆测试。
+         *
+         * 与 MiniMax / 阿里不同：MiMo 的 voiceclone 是「无状态零样本克隆」，
+         * 没有注册音色的接口，也没有 voice_id 可回收 —— 每次合成都必须把参考音频
+         * 整段塞进 audio.voice（实测 ~827KB base64、单次 17+ 秒）。
+         * 因此这里只能拿内置测试音频真实合成一句，用「能不能拿到音频」来验证
+         * Key / 模型名 / Base URL / 参考音频整条链路是否通。
+         */
+        const { synthesizeXiaomiMimoVoiceCloneBuffer } = await import("@/lib/xiaomiMimoVoice");
+        const testAudioPath = path.join(process.cwd(), "res", "voice-presets", "can_clone", "prompt_voice_test.wav");
+        if (!fs.existsSync(testAudioPath)) {
+          throw new Error(`测试音频不存在: ${testAudioPath}`);
+        }
+        // 参考音频懒加载：函数形式只在真正要打上游时才读盘
+        const result = await synthesizeXiaomiMimoVoiceCloneBuffer({
+          apiKey: trimmedApiKey,
+          baseUrl: trimmedBaseUrl,
+          model: trimmedModel || "mimo-v2.5-tts-voiceclone",
+          text: "这是 AI 故事设置页的语音克隆模型测试，克隆音色合成功能正常。",
+          referenceAudioBuffer: async () => fs.readFileSync(testAudioPath),
+          // 内置测试音频是 wav，按 wav 声明 mime，避免上游按 mp3 解析出错
+          referenceAudioMime: "audio/wav",
+          format: "mp3",
+          // 测试必须真打上游：否则 5 分钟内重复点测试会命中缓存、换 Key 也验证不出来
+          bypassCache: true,
+        });
+        if (!result.buffer?.length) {
+          throw new Error("xiaomimimo 语音克隆未返回音频数据");
+        }
+        // 落盘后返回 URL，前端「测试结果」弹窗即可直接播放
+        const cloneSavePath = `/temp/voice-clone-test/${userId || "guest"}/${Date.now()}_${uuidv4()}.mp3`;
+        await u.oss.writeFile(cloneSavePath, result.buffer);
+        const cloneAudioUrl = await u.oss.getFileUrl(cloneSavePath);
+        console.log("[testVoiceClone] xiaomimimo 克隆测试通过", {
+          model: result.model,
+          bufferBytes: result.buffer.length,
+        });
+        res.status(200).send(success(cloneAudioUrl));
       } else if (trimmedManufacturer === "siliconflow") {
         // SiliconFlow TTS 测试
         const { synthesizeSiliconFlowTtsBuffer } = await import("@/lib/siliconflowVoice");
