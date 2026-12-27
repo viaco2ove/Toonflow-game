@@ -17,6 +17,19 @@ import { DebugLogUtil } from "@/utils/debugLogUtil";
 const ROOT_DIR = getLocalToolRootDir();
 
 /**
+ * 慢环境判定：安卓 PRoot Ubuntu 上 `import torch` 实测要 90 秒左右（PRoot 做 syscall 翻译），
+ * Windows 只要几秒。所有「等 Python 就绪」的超时都按此放大，否则会被误判成依赖没装，
+ * 进而去 pip 下载几百 MB 的 torch（实测手机 50KB/s，30 分钟也装不完）。
+ */
+const EMBED_SLOW_PLATFORM = process.platform !== "win32";
+/** 依赖检查（import sentence_transformers）超时 */
+const TIMEOUT_DEP_CHECK_MS = EMBED_SLOW_PLATFORM ? 300000 : 120000;
+/** Python 子进程启动 + 模型加载超时 */
+const TIMEOUT_PY_START_MS = EMBED_SLOW_PLATFORM ? 300000 : 20000;
+/** 已有子进程但尚未 ready 时的等待上限 */
+const TIMEOUT_PY_WAIT_MS = EMBED_SLOW_PLATFORM ? 300000 : 5000;
+
+/**
  * 本地向量模型注册表。
  *
  * 用途：允许在「模型配置 → 向量模型」里切换本地向量模型，
@@ -383,7 +396,7 @@ async function ensureEmbedVenv(onProgress?: (msg: string, percent?: number) => v
 
   const basePython = await getBasePythonCmd();
   console.log(`[m3e-small] 创建 venv：${basePython} -m venv ${venvDir}`);
-  const created = await runCommandAsync(basePython, ["-m", "venv", venvDir], 300000);
+  const created = await runCommandAsync(basePython, ["-m", "venv", "--system-site-packages", venvDir], 300000);
   if (!created || !(await hasEmbedVenv())) {
     console.error(`[m3e-small] venv 创建失败（base python = ${basePython}）`);
     return false;
@@ -413,7 +426,7 @@ async function ensurePythonReady(): Promise<void> {
       const check = setInterval(() => {
         if (embeddingReady) { clearInterval(check); resolve(); }
       }, 100);
-      setTimeout(() => { clearInterval(check); resolve(); }, 5000);
+      setTimeout(() => { clearInterval(check); resolve(); }, TIMEOUT_PY_WAIT_MS);
     });
     return;
   }
@@ -574,7 +587,7 @@ let initDone = false;
   // 20s 启动超时：超过 20s 说明 sentence-transformers 没装好 / 模型路径不对
   await Promise.race([
     initPromise,
-    new Promise<void>((_, reject) => setTimeout(() => reject(new Error("Python subprocess 启动超时（20s）")), 20000)),
+    new Promise<void>((_, reject) => setTimeout(() => reject(new Error("Python subprocess 启动超时（慢环境放宽）")), TIMEOUT_PY_START_MS)),
   ]);
   dlog("[m3e-small] 模型已加载，向量引擎就绪");
 }
@@ -844,7 +857,7 @@ async function _installEmbed(onProgress: (msg: string, percent?: number) => void
     report("检查 sentence-transformers...", 30);
     const stOk = await runPythonAsync(
       ["-c", "from sentence_transformers import SentenceTransformer; print('ok')"],
-      60000,
+      TIMEOUT_DEP_CHECK_MS,
     );
     if (installAbortFlag) throw new Error("INSTALL_ABORTED");
 
@@ -855,14 +868,14 @@ async function _installEmbed(onProgress: (msg: string, percent?: number) => void
       const pipBase = await getPipCmd();
       let pipOk = await runCommandAsync(
         pipBase,
-        ["-m", "pip", "install", "sentence-transformers", "--quiet", "--no-cache-dir"],
+        ["-m", "pip", "install", "sentence-transformers", "--quiet"],
         1800000,
         onProgress,
       );
       if (!pipOk) {
         pipOk = await runCommandAsync(
           pipBase,
-          ["-m", "pip", "install", "sentence-transformers", "--quiet", "--no-cache-dir", "--break-system-packages"],
+          ["-m", "pip", "install", "sentence-transformers", "--quiet", "--break-system-packages"],
           1800000,
           onProgress,
         );
@@ -871,7 +884,7 @@ async function _installEmbed(onProgress: (msg: string, percent?: number) => void
       // 装完再验证一次，避免 pip 报成功但 import 失败
       const verifyOk = await runPythonAsync(
         ["-c", "from sentence_transformers import SentenceTransformer; print('ok')"],
-        60000,
+        TIMEOUT_DEP_CHECK_MS,
       );
       if (!verifyOk) throw new Error("sentence-transformers 已安装但 import 失败，请检查 Python 环境");
     }
