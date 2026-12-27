@@ -7,7 +7,7 @@ const router = express.Router();
 
 const DEDICATED_AVATAR_MATTING_MANUFACTURERS = new Set(["bria", "aliyun_imageseg", "tencent_ci", "local_birefnet", "local_modnet"]);
 
-const SLOT_CONFIG_RULES: Record<string, { type: "text" | "image" | "voice" | "voice_design" | "voice_clone"; modelType?: "asr" | "tts"; manufacturer?: string | string[] }> = {
+const SLOT_CONFIG_RULES: Record<string, { type: "text" | "image" | "voice" | "voice_design" | "voice_clone" | "embedding"; modelType?: "asr" | "tts"; manufacturer?: string | string[] }> = {
   storyboardAgent: { type: "text" },
   outlineScriptAgent: { type: "text" },
   assetsPrompt: { type: "text" },
@@ -27,6 +27,8 @@ const SLOT_CONFIG_RULES: Record<string, { type: "text" | "image" | "voice" | "vo
   storyVoiceCloneModel: { type: "voice_clone" },
   storyVoiceModel: { type: "voice", modelType: "tts" },
   storyAsrModel: { type: "voice", modelType: "asr" },
+  // 向量模型槽位：只允许绑定 type=embedding 的配置，避免把文本/图像模型绑进来
+  embeddingModel: { type: "embedding" },
 };
 
 function configMatchesSlotRule(
@@ -65,6 +67,10 @@ function configMatchesSlotRule(
     if (type !== "voice") return false;
     if (rule.modelType === "asr") return modelType === "asr" && manufacturerMatched;
     return modelType !== "asr" && manufacturerMatched;
+  }
+  if (rule.type === "embedding") {
+    // 向量模型槽位只认 type=embedding（文本/图像/语音配置一律拒绝）
+    return type === "embedding" && manufacturerMatched;
   }
   return true;
 }

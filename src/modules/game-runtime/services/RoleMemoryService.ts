@@ -65,7 +65,7 @@ export interface RoleMemoryRow {
   createdAt?: number;
   lastHitAt?: number;
   hitCount?: number;
-  // ★ P2: m3e-small 512d float32 BLOB（VARBINARY(2048)）
+  // ★ P2: 向量（float32 小端 BLOB，维度由当前向量模型决定，默认 m3e-small 512d）
   vec?: Buffer | Buffer[] | null;
 }
 
@@ -230,12 +230,121 @@ export async function persistRoleMemoryFacts(params: {
   return stats;
 }
 
+// ============================================================================
+// 召回档位与回溯水位
+// ============================================================================
+
 /**
- * 发言器读取：说话人可见的记忆 = 自己的 + 关于用户的 + 全局的。
+ * 单档召回预算。
+ *
+ * 依据 md/curr_design/剧情编排/角色发言/V1/角色发言-深度思考(查历史).md §4.4：
+ * 「开关 × 路由档」的组合收敛成一张表，避免调用点各拼一套数字。
+ */
+export interface RoleMemoryRecallBudget {
+  /** 最终注入 prompt 的条数 */
+  limit: number;
+  /** 字符预算（不是 token） */
+  charBudget: number;
+  /** SQL 粗筛候选上限，保护最坏情况下的内存峰值 */
+  maxCandidates: number;
+}
+
+export const ROLE_MEMORY_RECALL_MATRIX: Record<"off" | "onStandard" | "onCompact" | "onFast", RoleMemoryRecallBudget> = {
+  // 关闭：维持改造前的原配额，零回归
+  off: { limit: 3, charBudget: 200, maxCandidates: 500 },
+  // 开启 · standard（premium 非 compact）：主力档位
+  onStandard: { limit: 5, charBudget: 300, maxCandidates: 500 },
+  // 开启 · compact：弱模型少给
+  onCompact: { limit: 3, charBudget: 200, maxCandidates: 400 },
+  // 开启 · fast：补一点，不加太多延迟
+  onFast: { limit: 2, charBudget: 120, maxCandidates: 300 },
+};
+
+/**
+ * 重要性阈值下限。
+ *
+ * 2 是参数卡合成冷启动事实的固定分值（synthesizeBootstrapFact → importance: 2），
+ * 阈值一旦调到 3 以上，角色的"会什么/带着什么"会被整体滤掉，
+ * 开了深度回忆反而比不开更失忆。
+ */
+export const ROLE_MEMORY_MIN_IMPORTANCE = 2;
+
+/**
+ * 解析「回溯水位」（全局消息 ID 上限）。
+ *
+ * 为什么必须收敛到一处：
+ *   写入侧与读取侧曾各自去猜 state.lastMessageId，而 state 里根本没有这个键
+ *   （实测 29 个会话全空），于是 t_role_memory.sourceTurn 全表 NULL、
+ *   回溯保护形同虚设。现在统一按同一优先级取：
+ *     1. 本轮上下文的真实消息 id（recentMessages 里最大的 messageId）—— 最准，
+ *        回溯删消息后它会自动变小；
+ *     2. state.memoryCursor.lastMessageId —— 记忆游标，后台刷新链路一直在维护；
+ *     3. 都没有 → null（不设上限，兼容冷启动与调试路径）。
+ */
+export function resolveRecallSourceTurnCap(input: {
+  state?: Record<string, any> | null;
+  recentMessages?: Array<{ messageId?: number | null }> | null;
+}): number | null {
+  const maxMessageId = (Array.isArray(input.recentMessages) ? input.recentMessages : [])
+    .reduce((max, item) => {
+      const id = Number(item?.messageId || 0);
+      return Number.isFinite(id) && id > max ? id : max;
+    }, 0);
+  if (maxMessageId > 0) return maxMessageId;
+
+  const rawCursor = input.state?.memoryCursor;
+  const cursor = rawCursor && typeof rawCursor === "object" && !Array.isArray(rawCursor)
+    ? rawCursor as Record<string, any>
+    : {};
+  const cursorId = Number(cursor.lastMessageId || 0);
+  return Number.isFinite(cursorId) && cursorId > 0 ? cursorId : null;
+}
+
+/**
+ * 粗筛公共条件：可见性 + 回溯水位 + 重要性阈值。
+ *
+ * 两条读取路径（SQL 兜底 / 向量召回）必须共用同一份条件，
+ * 否则总有一侧会漏掉防串戏或回溯保护。
+ */
+function applyRoleMemoryScopeFilter(
+  query: any,
+  params: {
+    storyId: string;
+    speakerName: string;
+    sourceTurnCap?: number | null;
+    importanceMin?: number;
+    requireVec?: boolean;
+  },
+): any {
+  let q = query
+    .where({ storyId: params.storyId })
+    // 归属可见性：自己的 + 关于用户的 + 世界共享的；绝不放行空串（见文件头注释）
+    .whereIn("subjectId", [params.speakerName, "user", WORLD_SUBJECT_ID]);
+  if (params.requireVec) {
+    q = q.whereNotNull("vec");
+  }
+  const importanceMin = Number(params.importanceMin || 0);
+  if (importanceMin > 0) {
+    q = q.where("importance", ">=", importanceMin);
+  }
+  const cap = Number(params.sourceTurnCap);
+  if (Number.isFinite(cap) && cap > 0) {
+    // ★ 存量兼容：修复前写入的行 sourceTurn 是 NULL（水位未知），这里放行；
+    //   只有真正带水位的新行才做 <= cap 过滤，保证回溯后读不到"未来分支"。
+    q = q.where(function (this: any) {
+      this.whereNull("sourceTurn").orWhere("sourceTurn", "<=", cap);
+    });
+  }
+  return q;
+}
+
+/**
+ * 发言器读取（SQL 兜底 / 无向量时的降级路径）：
+ * 说话人可见的记忆 = 自己的 + 关于用户的 + 全局的。
  * sourceTurn 过滤保证回溯后只能读到回溯点之前的记忆，防止"穿越"。
  *
- * @param sourceTurnCap 全局消息 ID 上限（lastMessageId），回溯时自动还原成旧值。
- *                       undefined/null 表示无限制（自由发言等场景）。
+ * @param sourceTurnCap 全局消息 ID 上限（用 resolveRecallSourceTurnCap 统一解析），
+ *                      undefined/null 表示无限制（自由发言等场景）。
  */
 export async function loadRoleMemoriesForSpeaker(params: {
   storyId: string | number;
@@ -243,21 +352,20 @@ export async function loadRoleMemoriesForSpeaker(params: {
   limit?: number;
   /** 全局消息 ID 上限，未定义时不限制 sourceTurn */
   sourceTurnCap?: number | null;
+  /** 重要性阈值，默认 2（保住冷启动事实） */
+  importanceMin?: number;
 }): Promise<RoleMemoryRow[]> {
   try {
     const db = getGameDb();
     const storyId = String(params.storyId || "");
     if (!storyId || !db || !params.speakerName) return [];
     const limit = Math.min(Math.max(Number(params.limit || 8), 1), 12);
-    // ★ 回溯保护：只读回溯点之前产生的记忆（按全局消息 ID 水位）
-    // ★ 归属可见性：自己的(np) + 关于用户的(user) + 世界共享的(__world__)
-    //   注意不能放行空串，否则归属判定失败的漏网记录会对全体角色广播。
-    const q = db("t_role_memory")
-      .where({ storyId })
-      .whereIn("subjectId", [params.speakerName, "user", WORLD_SUBJECT_ID]);
-    if (Number.isFinite(params.sourceTurnCap) && params.sourceTurnCap! > 0) {
-      q.where("sourceTurn", "<=", params.sourceTurnCap);
-    }
+    const q = applyRoleMemoryScopeFilter(db("t_role_memory"), {
+      storyId,
+      speakerName: params.speakerName,
+      sourceTurnCap: params.sourceTurnCap,
+      importanceMin: params.importanceMin ?? ROLE_MEMORY_MIN_IMPORTANCE,
+    });
     const rows: RoleMemoryRow[] = await q
       .orderBy("importance", "desc")
       .orderBy("createdAt", "desc")
@@ -295,39 +403,67 @@ function cosineScore(a: number[], b: number[]): number {
   return dot / (nA * nB);
 }
 
-/** Blob → number[]（512d m3e-small） */
-function blobToVector(blob: Buffer | Buffer[] | null | undefined): number[] | null {
+/**
+ * Blob → number[]（按当前向量模型维度解码）
+ *
+ * ★ 维度必须显式传入，不能写死 512：
+ *   vec 是裸 float32 BLOB，自身不带维度信息。换了向量模型（如 1024 维）之后，
+ *   存量 512 维的 BLOB 必须被识别为「脏数据」丢弃，而不是按新维度硬读出垃圾向量。
+ *
+ * 判定规则：字节数必须【严格等于】 dim * 4。
+ * - 少于 → 数据不完整；
+ * - 多于 → 说明是别的模型（维度更大）留下的，截断读取会让余弦完全失真。
+ */
+function blobToVector(
+  blob: Buffer | Buffer[] | null | undefined,
+  dim: number,
+): number[] | null {
   if (!blob || !Buffer.isBuffer(blob)) return null;
-  if (blob.length < 512 * 4) return null;
-  const vec: number[] = new Array(512);
-  for (let i = 0; i < 512; i++) {
+  if (!Number.isFinite(dim) || dim <= 0) return null;
+  if (blob.length !== dim * 4) return null;
+  const vec: number[] = new Array(dim);
+  for (let i = 0; i < dim; i++) {
     vec[i] = blob.readFloatLE(i * 4);
   }
   return vec;
 }
 
 /**
- * P2 向量召回：
+ * P2 向量召回（三段式：SQL 粗筛 → 内存精排 → 预算裁剪）：
  * 1. 用 recallQueries 编码 query 向量（多个 query 取 max pooling）
- * 2. 扫全表（storyId 下所有有 vec 的行，★ sourceTurnCap 过滤回溯保护）
+ * 2. SQL 粗筛：上限 + 回溯水位 + 重要性阈值，按 sourceTurn 倒序取候选
  * 3. score = 0.5*cos + 0.3*importance/5 + 0.2*timeDecay（timeDecay = 0.5^(Δturn/50)）
- * 4. 取 top N，按 subjectId 过滤（防串戏），上限 3 条/最高 200 token
- * 5. 失败时降级回 SQL 排序
+ * 4. 按字符预算裁剪，失败时降级回 SQL 排序（水位必须一起带上）
+ *
+ * ★ 为什么不设"时间窗下界"：sourceTurn 记的是记忆凝练落表那一刻的 lastMessageId，
+ *   不是事实发生的轮次。第 3 章发生的事可能第 5 章才落表，用 cap-N 砍掉的是
+ *   "落表久远"的行，而深度回忆要的恰恰是更早的记忆 —— 方向相反。
+ *   "更早"交给 timeDecay 降权，不做硬砍。
  *
  * @param recallQueries  召回查询语句（多个则 max pooling）
  * @param speakerName    当前说话人角色名
  * @param sourceTurnCap  全局消息 ID 上限（算时间衰减 + 回溯过滤）
- * @param topK           取 topN（默认 3）
- * @param tokenBudget    最高 token 预算（默认 200，约 3 条 x ~60 字）
+ * @param limit          取 topN（默认 3）
+ * @param charBudget     字符预算（默认 200 ≈ 3 条 × 60 字）
+ * @param tokenBudget    @deprecated 旧名，代码比的其实是字符数；仅作兼容入口
+ * @param maxCandidates  SQL 粗筛候选上限（默认 500）
+ * @param importanceMin  重要性阈值（默认 2 = 保住冷启动事实）
  */
 export async function recallRoleMemories(params: {
   storyId: string | number;
   recallQueries: string[];
   speakerName: string;
-  /** 全局消息 ID 上限（lastMessageId），undefined/null 表示无限制 */
+  /** 全局消息 ID 上限（用 resolveRecallSourceTurnCap 统一解析），undefined/null 表示无限制 */
   sourceTurnCap?: number | null;
   limit?: number;
+  /** 字符预算 */
+  charBudget?: number;
+  /** @deprecated 等价于 charBudget，仅为兼容旧调用点保留 */
   tokenBudget?: number;
+  /** SQL 粗筛候选硬上限 */
+  maxCandidates?: number;
+  /** 重要性阈值 */
+  importanceMin?: number;
 }): Promise<RoleMemoryRow[]> {
   const {
     storyId,
@@ -335,97 +471,228 @@ export async function recallRoleMemories(params: {
     speakerName,
     sourceTurnCap,
     limit = 3,
-    tokenBudget = 200,
+    maxCandidates = 500,
+    importanceMin = ROLE_MEMORY_MIN_IMPORTANCE,
   } = params;
+  // ★ 命名纠偏：历史参数叫 tokenBudget，但比较的是 content.length，单位是字符
+  const charBudget = Math.max(0, Number(params.charBudget ?? params.tokenBudget ?? 200));
+  const startedAt = Date.now();
 
   try {
-    // 动态导入避免循环依赖（localEmbed 路径深）
-    const localEmbed = await import("@/lib/localEmbed");
+    // 动态导入避免循环依赖（localEmbed / embedding provider 路径深）
+    const { getEmbeddingProvider } = await import("@/lib/embedding");
     const db = getGameDb();
     const sid = String(storyId || "");
+    if (!sid || !speakerName) return [];
 
     // 1. 编码 recall query（max pooling 多个 query）
     let queryVec: number[] | null = null;
-    if (recallQueries.length) {
-      const vectors = await Promise.all(
-        recallQueries.map((q) => localEmbed.encodeTexts([q]))
-      );
-      // max pooling across queries
-      queryVec = new Array(512).fill(-Infinity);
-      for (const v of vectors) {
-        if (!v || !v[0]) continue;
-        for (let i = 0; i < 512; i++) {
-          if (v[0][i] > queryVec[i]) queryVec[i] = v[0][i];
+    // ★ 记录"真正拿到向量"的 query 数。encode 失败时必须抛异常由这里接住降级，
+    //   如果只判断 queryVec 是否为空，会带着全 -Infinity 继续算余弦，
+    //   得到 Infinity/NaN 分数、排序退化成随机，还打着 source:"vec" 让人以为做了语义召回。
+    let embeddedCount = 0;
+    // 当前生效向量模型的维度 / 名称（来自「模型配置 → 向量模型」，无配置时为 m3e-small 512）
+    let embedDim = 0;
+    let providerName = "";
+    let providerError = "";
+    try {
+      const provider = await getEmbeddingProvider();
+      embedDim = provider.dim;
+      providerName = provider.name;
+      if (recallQueries.length) {
+        const vectors = await Promise.all(recallQueries.map((q) => provider.encode([q])));
+        // max pooling across queries
+        const pooled = new Array(embedDim).fill(-Infinity);
+        for (const v of vectors) {
+          if (!v || !v[0] || v[0].length !== embedDim) continue;
+          embeddedCount += 1;
+          for (let i = 0; i < embedDim; i++) {
+            if (v[0][i] > pooled[i]) pooled[i] = v[0][i];
+          }
         }
+        if (embeddedCount > 0) queryVec = pooled;
       }
+    } catch (err) {
+      // 向量模型不可用（未安装 / Python 起不来 / 在线 provider 未接入 / 维度配置不符）：
+      // 记下原因后统一走下面的 SQL 降级，保证"开了深度回忆也能拿到记忆"。
+      providerError = (err as any)?.message || String(err);
+      console.warn("[role-memory] embedding provider unavailable:", providerError);
+      queryVec = null;
     }
-    if (!queryVec) return [];
+    if (!queryVec) {
+      // 直接降级到 SQL 读取，而不是返回空或乱序。
+      const rows = await loadRoleMemoriesForSpeaker({
+        storyId,
+        speakerName,
+        limit: Math.max(limit, 3),
+        sourceTurnCap,
+        importanceMin,
+      });
+      console.log("[speaker:recall]", JSON.stringify({
+        enabled: true,
+        picked: rows.length,
+        candidates: rows.length,
+        embedMs: Date.now() - startedAt,
+        source: "sql_fallback_no_embed",
+        queries: recallQueries.length,
+        provider: providerName || null,
+        providerError: providerError || null,
+      }));
+      return rows;
+    }
+    const embedMs = Date.now() - startedAt;
 
-    // 2. 拉全表向量数据（只看有 vec 的行，★ 回溯保护：只读回溯点之前的记忆）
+    // 2. SQL 粗筛：水位 + 重要性 + LIMIT（★ 不设时间下界，见函数注释）
+    //    排序用 sourceTurn 而不是 importance —— 深度回忆要的是"相关"，
+    //    按重要性取前 N 会把语义相关但低分的行提前挤掉。
+    //    ★ 必须再补 id DESC 兜底：存量行 sourceTurn 全是 NULL（实测 3642/3642），
+    //      只按 sourceTurn 排序时同值行的先后由存储顺序决定，
+    //      "取最新 500 条"实际变成"随机取 500 条"，会把真正近期的记忆挤出去。
+    const scanStartedAt = Date.now();
     const validCap = Number.isFinite(sourceTurnCap) && sourceTurnCap! > 0 ? sourceTurnCap! : null;
-    const q = db("t_role_memory")
-      .where({ storyId: sid })
-      .whereIn("subjectId", [speakerName, "user", WORLD_SUBJECT_ID])
-      .whereNotNull("vec");
-    if (validCap !== null) {
-      q.where("sourceTurn", "<=", validCap);
+    const allRows: RoleMemoryRow[] = await applyRoleMemoryScopeFilter(db("t_role_memory"), {
+      storyId: sid,
+      speakerName,
+      sourceTurnCap: validCap,
+      importanceMin,
+      requireVec: true,
+    })
+      .orderBy("sourceTurn", "desc")
+      .orderBy("id", "desc")
+      .limit(Math.max(1, Number(maxCandidates) || 500))
+      .select("*");
+
+    if (!allRows.length) {
+      console.log("[speaker:recall]", JSON.stringify({
+        enabled: true, picked: 0, candidates: 0, chars: 0,
+        embedMs, scanMs: Date.now() - scanStartedAt, source: "empty",
+      }));
+      return [];
     }
-    const allRows: RoleMemoryRow[] = await q.select("*");
 
-    if (!allRows.length) return [];
+    // 3. 时间衰减基准：优先用回溯水位；缺失时退化成本批候选里最大的 sourceTurn；
+    //    再没有（存量行 sourceTurn 全 NULL）就按 createdAt 的分钟级半衰期兜底。
+    //    否则 Δturn 恒为 0，timeDecay 恒等于 1，衰减等于没算。
+    let decayBase = validCap;
+    if (decayBase === null) {
+      const maxTurn = allRows.reduce((max, row) => Math.max(max, Number(row.sourceTurn || 0)), 0);
+      if (maxTurn > 0) decayBase = maxTurn;
+    }
 
-    // 3. 暴力扫描，计算加权分
+    // 4. 暴力扫描，计算加权分
     const now = Date.now();
+    // ★ 维度不符的行（换了向量模型但没重新向量化）必须当脏数据丢弃，
+    //   否则会拿旧模型的向量和新模型的 query 向量算余弦，分数毫无意义。
+    let dimMismatch = 0;
     const scored = allRows
       .map((row) => {
-        const vec = blobToVector(row.vec as unknown as Buffer);
-        if (!vec) return null;
+        const vec = blobToVector(row.vec as unknown as Buffer, embedDim);
+        if (!vec) {
+          dimMismatch += 1;
+          return null;
+        }
         const cos = cosineScore(queryVec!, vec);
         const importance = (row.importance ?? 3) / 5;
-        const cap = validCap ?? (row.sourceTurn ?? 0);
-        const turnDelta = Math.abs((row.sourceTurn ?? 0) - cap);
-        const timeDecay = Math.pow(0.5, turnDelta / 50);
+        const timeDecay = decayBase !== null
+          ? Math.pow(0.5, Math.abs(Number(row.sourceTurn || 0) - decayBase) / 50)
+          // 无任何水位可用时按时间兜底：1 小时半衰
+          : Math.pow(0.5, Math.max(0, now - Number(row.createdAt || 0)) / (60 * 60 * 1000));
         const score = 0.5 * cos + 0.3 * importance + 0.2 * timeDecay;
         return { row, score };
       })
       .filter(Boolean) as Array<{ row: RoleMemoryRow; score: number }>;
 
-    // 4. 按 score 降序，取 top + token budget
+    // ★ 候选全因维度不符被丢弃（典型场景：换了向量模型但没点「重新向量化」）：
+    //   不能直接返回空数组 —— 那会让"深度回忆"静默失效，用户以为开关坏了。
+    //   降级回 SQL 排序，并在日志里明确提示去重新向量化。
+    if (!scored.length && dimMismatch > 0) {
+      const rows = await loadRoleMemoriesForSpeaker({
+        storyId,
+        speakerName,
+        limit: Math.max(limit, 3),
+        sourceTurnCap,
+        importanceMin,
+      });
+      console.log("[speaker:recall]", JSON.stringify({
+        enabled: true,
+        picked: rows.length,
+        candidates: allRows.length,
+        dimMismatch,
+        embedMs,
+        scanMs: Date.now() - scanStartedAt,
+        source: "sql_fallback_dim_mismatch",
+        provider: providerName,
+        dim: embedDim,
+      }));
+      return rows;
+    }
+
+    // 5. 按 score 降序，按条数 + 字符预算裁剪
     scored.sort((a, b) => b.score - a.score);
-    const totalChars = scored.reduce((s, x) => s + (x.row.content?.length ?? 0), 0);
     let usedChars = 0;
     const picked: RoleMemoryRow[] = [];
     for (const { row } of scored) {
-      const itemChars = (row.content?.length ?? 0) + 8; // "【scope】" 约 8 字符
       if (picked.length >= limit) break;
-      if (usedChars + itemChars > tokenBudget) break;
+      const itemChars = (row.content?.length ?? 0) + 8; // "【scope】" 约 8 字符
+      // ★ 超预算只跳过这一条，不能 break：否则一条长记忆会把后面更短的候选全丢掉
+      if (usedChars + itemChars > charBudget) continue;
       picked.push(row);
       usedChars += itemChars;
     }
 
-    // 5. 异步更新命中
+    // 6. 异步更新命中
     void db("t_role_memory")
       .whereIn("id", picked.map((r) => Number(r.id || 0)).filter(Boolean))
       .increment("hitCount", 1)
       .update({ lastHitAt: now })
       .catch(() => undefined);
 
+    // 7. 可观测（md §8）：一条日志看全"查了多少、选了多少、花了多久"
+    console.log("[speaker:recall]", JSON.stringify({
+      enabled: true,
+      picked: picked.length,
+      candidates: allRows.length,
+      chars: usedChars,
+      embedMs,
+      scanMs: Date.now() - scanStartedAt,
+      cap: validCap,
+      source: "vec",
+      provider: providerName,
+      dim: embedDim,
+      dimMismatch,
+    }));
+
     return picked;
   } catch (err) {
     console.warn("[role-memory] vector recall failed, fallback to SQL:", (err as any)?.message || String(err));
-    // 降级：回退 SQL 排序
-    return loadRoleMemoriesForSpeaker({ storyId, speakerName, limit });
+    // ★ 降级必须带上同一份水位与阈值，否则向量一失败就可能读到回溯点之后的分支
+    return loadRoleMemoriesForSpeaker({
+      storyId,
+      speakerName,
+      limit: Math.max(limit, 3),
+      sourceTurnCap,
+      importanceMin,
+    });
   }
 }
 
-/** 将 content 文本编码为 vec 并回写入数据库（幂等） */
+/**
+ * 将 content 文本编码为 vec 并回写入数据库（幂等）。
+ *
+ * ★ 维度来自当前生效的向量模型配置（不是写死 512）：
+ *   换了模型之后新写入的行必须按新维度落 BLOB，否则读取侧会把它当脏数据丢弃。
+ * ★ encode 失败必须抛异常（provider 契约），这里捕获后只记日志，
+ *   不影响记忆行本身已经写入的事实。
+ */
 export async function vectorizeExistingRow(rowId: number, content: string): Promise<void> {
   try {
-    const localEmbed = await import("@/lib/localEmbed");
-    const vectors = await localEmbed.encodeTexts([content]);
+    const { getEmbeddingProvider } = await import("@/lib/embedding");
+    const provider = await getEmbeddingProvider();
+    const vectors = await provider.encode([content]);
     if (!vectors || !vectors[0]) return;
-    const buf = Buffer.alloc(512 * 4);
-    for (let i = 0; i < 512; i++) {
+    const dim = provider.dim;
+    const buf = Buffer.alloc(dim * 4);
+    for (let i = 0; i < dim; i++) {
       buf.writeFloatLE(vectors[0][i], i * 4);
     }
     const db = getGameDb();

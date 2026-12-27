@@ -1,4 +1,4 @@
-// @db-hash 6940141670c63d8f1eae1af6191322df
+// @db-hash 1a60053863db79624443c2245d21aaa5
 //该文件由脚本自动生成，请勿手动修改
 
 export interface knex_migrations {
@@ -96,6 +96,7 @@ export interface t_config {
   'cacheReadPricePer1M'?: number | null;
   'createTime'?: number | null;
   'currency'?: string | null;
+  'dim'?: number | null;
   'id'?: number;
   'inputPricePer1M'?: number | null;
   'manufacturer'?: string | null;

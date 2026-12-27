@@ -2350,6 +2350,10 @@ function scheduleSessionMemoryRefresh(params: {
     chapter: params.chapter,
     state: params.state,
     recentMessages: params.recentMessages,
+    sessionId: params.sessionId,
+    // ★ 回溯水位：这里手上就有本批消息的最大 id，直接透传给 t_role_memory.sourceTurn。
+    //   以前写表侧去读 state.lastMessageId（该键不存在），导致 sourceTurn 全表 NULL。
+    lastMessageId: params.lastMessageId,
     onResolved: async (memory) => {
       const row = await getGameDb()("t_gameSession").where({ sessionId: params.sessionId }).first();
       if (!row) return;

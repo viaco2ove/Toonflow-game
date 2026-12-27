@@ -15,14 +15,104 @@ import { getLocalToolRootDir } from "@/lib/runtimePaths";
 import { DebugLogUtil } from "@/utils/debugLogUtil";
 
 const ROOT_DIR = getLocalToolRootDir();
-const EMBED_ROOT = path.join(ROOT_DIR, "m3e-small");
-const STATE_FILE = path.join(EMBED_ROOT, "install-state.json");
-const MODELS_DIR = path.join(EMBED_ROOT, "models");
 
-// 模型标识
-const MODEL_NAME = "moka-ai/m3e-small";
-// HuggingFace 镜像（国内可访问）
-const MODEL_MIRROR_URL = "https://hf-mirror.com/moka-ai/m3e-small";
+/**
+ * 本地向量模型注册表。
+ *
+ * 用途：允许在「模型配置 → 向量模型」里切换本地向量模型，
+ * 而不是把 m3e-small 写死。每个模型独立一个安装目录（ROOT_DIR/<dir>），
+ * 互不覆盖，切换时只卸载/重载 Python 子进程。
+ *
+ * ★ dim 必须写死而不是运行时探测：t_role_memory.vec 是裸 float32 BLOB，
+ *   读取侧只能靠「字节数 === dim * 4」判断这一行是不是当前模型产出的。
+ */
+export interface LocalEmbedModelInfo {
+  /** HuggingFace repo id，同时也是模型配置里的 model 值 */
+  name: string;
+  /** 本地安装目录名（位于 ROOT_DIR 下） */
+  dir: string;
+  /** 输出向量维度 */
+  dim: number;
+  /** 界面展示名 */
+  label: string;
+  /** 体积/用途备注，仅用于界面提示 */
+  note: string;
+}
+
+export const LOCAL_EMBED_MODELS: LocalEmbedModelInfo[] = [
+  {
+    name: "moka-ai/m3e-small",
+    dir: "m3e-small",
+    dim: 512,
+    label: "m3e-small（默认）",
+    note: "512 维，约 400MB，老用户已装",
+  },
+  {
+    name: "thenlper/gte-small-zh",
+    dir: "gte-small-zh",
+    dim: 512,
+    label: "gte-small-zh",
+    note: "512 维，约 100MB，中文检索更准",
+  },
+  {
+    name: "BAAI/bge-small-zh-v1.5",
+    dir: "bge-small-zh-v1.5",
+    dim: 512,
+    label: "bge-small-zh-v1.5",
+    note: "512 维，约 100MB，中文检索常用",
+  },
+];
+
+/** 默认本地向量模型（无任何向量模型配置时的兜底，保证老用户零回归） */
+const DEFAULT_LOCAL_EMBED_MODEL = LOCAL_EMBED_MODELS[0];
+
+/** 当前生效的本地向量模型名（可被 setActiveEmbedModel 切换） */
+let activeModelName = DEFAULT_LOCAL_EMBED_MODEL.name;
+
+/** 取当前生效模型的注册信息；未注册的名字一律回退默认模型 */
+function activeModel(): LocalEmbedModelInfo {
+  return LOCAL_EMBED_MODELS.find((m) => m.name === activeModelName) || DEFAULT_LOCAL_EMBED_MODEL;
+}
+
+/** 当前模型的安装根目录 */
+function embedRoot(): string {
+  return path.join(ROOT_DIR, activeModel().dir);
+}
+
+/** 当前模型的安装状态文件 */
+function stateFile(): string {
+  return path.join(embedRoot(), "install-state.json");
+}
+
+/** 当前模型的模型文件目录 */
+function modelsDir(): string {
+  return path.join(embedRoot(), "models");
+}
+
+/**
+ * 向量模型专用 Python 虚拟环境目录（所有本地向量模型共用一套依赖）。
+ *
+ * 为什么不直接用系统 Python：
+ * - 系统 Python 可能是 conda base / 受保护目录，pip 写入 site-packages 需要管理员权限
+ *   （实测 `WinError 5 拒绝访问: ...\miniconda3\Lib\site-packages\mpmath`），安装必然失败；
+ * - 依赖只有 sentence-transformers / torch 这一套，多个向量模型可共用；
+ * - 放在用户可写目录下，与 avatar-matting / moss-tts-nano 的 venv 做法一致。
+ */
+function embedVenvDir(): string {
+  return path.join(ROOT_DIR, "embed-venv");
+}
+
+/** 专用 venv 里的 python 可执行文件路径 */
+function embedVenvPython(): string {
+  return process.platform === "win32"
+    ? path.join(embedVenvDir(), "Scripts", "python.exe")
+    : path.join(embedVenvDir(), "bin", "python3");
+}
+
+/** 专用 venv 是否已创建 */
+async function hasEmbedVenv(): Promise<boolean> {
+  return fileExists(embedVenvPython());
+}
 
 // 6 类意图 exemplar（与 litter_llama/__main__.py:223-270 一致）
 const INTENT_EXEMPLARS: Array<{ intent: string; exemplars: string[] }> = [
@@ -60,7 +150,7 @@ function dlog(...args: unknown[]): void {
 async function readState(): Promise<InstallState | null> {
   if (cachedState) return cachedState;
   try {
-    const content = await fsp.readFile(STATE_FILE, "utf8");
+    const content = await fsp.readFile(stateFile(), "utf8");
     cachedState = JSON.parse(content) as InstallState;
     return cachedState;
   } catch {
@@ -70,8 +160,8 @@ async function readState(): Promise<InstallState | null> {
 
 async function writeState(state: InstallState): Promise<void> {
   cachedState = state;
-  await fsp.mkdir(EMBED_ROOT, { recursive: true });
-  await fsp.writeFile(STATE_FILE, JSON.stringify(state, null, 2), "utf8");
+  await fsp.mkdir(embedRoot(), { recursive: true });
+  await fsp.writeFile(stateFile(), JSON.stringify(state, null, 2), "utf8");
 }
 
 async function fileExists(p: string): Promise<boolean> {
@@ -88,10 +178,16 @@ export async function getEmbedInstallStatus(): Promise<{
   canInstall: boolean;
   message: string;
   model: string;
+  /** 当前生效模型的向量维度（读取侧按它解码 BLOB） */
+  dim: number;
+  /** 当前生效模型的展示名 */
+  label: string;
   progressPercent?: number;
 }> {
   const state = await readState();
   const modelDir = await findModelDir();
+  const venvReady = await hasEmbedVenv();
+  const model = activeModel();
 
   if (state?.status === "installing") {
     const elapsed = state.startedAt ? Date.now() - state.startedAt : 0;
@@ -100,7 +196,9 @@ export async function getEmbedInstallStatus(): Promise<{
       installed: false,
       canInstall: false,
       message: state.message || `正在安装中...（已进行 ${Math.floor(elapsed / 1000)} 秒）`,
-      model: MODEL_NAME,
+      model: model.name,
+      dim: model.dim,
+      label: model.label,
       progressPercent: state.progressPercent,
     };
   }
@@ -111,17 +209,34 @@ export async function getEmbedInstallStatus(): Promise<{
       installed: false,
       canInstall: true,
       message: state.lastError || state.message || "安装失败，请重试",
-      model: MODEL_NAME,
+      model: model.name,
+      dim: model.dim,
+      label: model.label,
     };
   }
 
   if (state?.status === "installed" && modelDir) {
+    // 模型文件到位但 Python 依赖（venv + sentence-transformers）缺失时不能报「已安装」，
+    // 否则用户看到已安装、点测试却报 No module named 'sentence_transformers'。
+    if (!venvReady) {
+      return {
+        status: "not_installed",
+        installed: false,
+        canInstall: true,
+        message: `${model.label} 模型文件已下载，但 Python 依赖未就绪（缺少 sentence-transformers），点击「安装」会创建独立 venv 并安装依赖`,
+        model: model.name,
+        dim: model.dim,
+        label: model.label,
+      };
+    }
     return {
       status: "installed",
       installed: true,
       canInstall: true,
-      message: "m3e-small 已安装，可以使用",
-      model: MODEL_NAME,
+      message: `${model.label} 已安装，可以使用`,
+      model: model.name,
+      dim: model.dim,
+      label: model.label,
     };
   }
 
@@ -129,20 +244,22 @@ export async function getEmbedInstallStatus(): Promise<{
     status: "not_installed",
     installed: false,
     canInstall: true,
-    message: "m3e-small 尚未安装，点击安装（sentence-transformers + 向量模型，约 400MB）",
-    model: MODEL_NAME,
+    message: `${model.label} 尚未安装，点击安装（sentence-transformers + 向量模型，${model.note}）`,
+    model: model.name,
+    dim: model.dim,
+    label: model.label,
   };
 }
 
 /** 查找模型目录（支持子目录结构） */
 async function findModelDir(): Promise<string | null> {
-  if (await fileExists(MODELS_DIR)) {
+  if (await fileExists(modelsDir())) {
     // 优先在 models/ 下找含 pytorch_model.bin / model.safetensors 的子目录
     // sentence-transformers 的 snapshot_download 会创建 1_Pooling 子目录，
     // 其 config.json 不含 model_type，会导致模型加载失败
-    const subs = await fsp.readdir(MODELS_DIR);
+    const subs = await fsp.readdir(modelsDir());
     for (const sub of subs) {
-      const subPath = path.join(MODELS_DIR, sub);
+      const subPath = path.join(modelsDir(), sub);
       const stat = await fsp.stat(subPath).catch(() => null);
       if (!stat?.isDirectory()) continue;
       const subFiles: string[] = await fsp.readdir(subPath).catch(() => []);
@@ -155,14 +272,14 @@ async function findModelDir(): Promise<string | null> {
     }
     // models/ 下直接是模型文件
     if (subs.some(f => f.endsWith(".bin") || f.endsWith(".safetensors"))) {
-      return MODELS_DIR;
+      return modelsDir();
     }
   }
   // 根目录 fallback
-  if (await fileExists(EMBED_ROOT)) {
-    const files = await fsp.readdir(EMBED_ROOT);
+  if (await fileExists(embedRoot())) {
+    const files = await fsp.readdir(embedRoot());
     if (files.some(f => f.endsWith(".bin") || f.endsWith(".safetensors"))) {
-      return EMBED_ROOT;
+      return embedRoot();
     }
   }
   return null;
@@ -207,7 +324,16 @@ async function resolveConfiguredPython(): Promise<string | null> {
 }
 
 async function getPythonCmd(): Promise<string> {
-  // 优先 env/pyvenv.cfg 指定的解释器（Windows: miniconda；Ubuntu: /root/miniconda3）
+  // 优先用向量模型专用 venv（装了 sentence-transformers 的那套解释器）
+  if (await hasEmbedVenv()) return embedVenvPython();
+  // 没有 venv 时回退系统 Python（仅用于「创建 venv」这种引导动作）
+  const configured = await resolveConfiguredPython();
+  if (configured) return configured;
+  return process.platform === "win32" ? "python" : "python3";
+}
+
+/** 取创建 venv 用的系统 Python（不受 venv 存在与否影响） */
+async function getBasePythonCmd(): Promise<string> {
   const configured = await resolveConfiguredPython();
   if (configured) return configured;
   return process.platform === "win32" ? "python" : "python3";
@@ -219,6 +345,37 @@ async function getPipCmd(): Promise<string> {
   return python; // 调用方统一用 [pipPath, "-m", "pip", ...] 的形式
 }
 
+/**
+ * 确保向量模型专用 venv 存在，必要时用系统 Python 创建。
+ *
+ * 为什么必须独立 venv：直接 pip install 到系统/conda Python 时，
+ * 写入 site-packages 常常需要管理员权限（实测 WinError 5 拒绝访问 mpmath），
+ * 安装会整体失败。venv 建在用户可写的 tools 目录下，绕开权限问题。
+ *
+ * @param onProgress 进度回调（消息, 百分比），用于安装接口向前端回显
+ * @returns venv 是否可用
+ */
+async function ensureEmbedVenv(onProgress?: (msg: string, percent?: number) => void): Promise<boolean> {
+  if (await hasEmbedVenv()) return true;
+
+  const venvDir = embedVenvDir();
+  onProgress?.("创建向量模型专用 Python 环境...", 10);
+  await fsp.mkdir(ROOT_DIR, { recursive: true });
+
+  const basePython = await getBasePythonCmd();
+  console.log(`[m3e-small] 创建 venv：${basePython} -m venv ${venvDir}`);
+  const created = await runCommandAsync(basePython, ["-m", "venv", venvDir], 300000);
+  if (!created || !(await hasEmbedVenv())) {
+    console.error(`[m3e-small] venv 创建失败（base python = ${basePython}）`);
+    return false;
+  }
+
+  // venv 自带 pip 版本可能偏旧，装 torch 这类大依赖时解析更稳：先升级一次（失败不阻断）
+  onProgress?.("升级 venv 内的 pip...", 20);
+  await runCommandAsync(embedVenvPython(), ["-m", "pip", "install", "--upgrade", "pip", "--quiet"], 300000);
+  return await hasEmbedVenv();
+}
+
 let requestId = 0;
 const pendingRequests = new Map<number, { resolve: (v: number[][]) => void; reject: (e: Error) => void }>();
 
@@ -228,7 +385,7 @@ async function ensurePythonReady(): Promise<void> {
 
   const modelDir = await findModelDir();
   if (!modelDir) {
-    throw new Error(`m3e-small 模型未安装，请先安装`);
+    throw new Error(`${activeModel().label} 模型未安装，请先安装`);
   }
 
   if (pythonProc) {
@@ -313,8 +470,8 @@ for line in sys.stdin:
         continue
 `;
 
-  const scriptPath = path.join(EMBED_ROOT, "_encode_server.py");
-  await fsp.mkdir(EMBED_ROOT, { recursive: true });
+  const scriptPath = path.join(embedRoot(), "_encode_server.py");
+  await fsp.mkdir(embedRoot(), { recursive: true });
   await fsp.writeFile(scriptPath, scriptContent, "utf8");
 
   dlog("[m3e-small] 启动 Python subprocess...");
@@ -434,8 +591,8 @@ function pythonRequest(action: string, texts?: string[]): Promise<number[][]> {
 // ============================================================================
 
 /**
- * 将文本列表编码为 m3e-small 512d 向量列表。
- * 失败时返回空数组，绝不抛异常。
+ * 将文本列表编码为当前本地模型的向量列表。
+ * 失败时返回空数组，绝不抛异常（保留旧行为：意图分析等旧调用点依赖它不炸）。
  * 注意：必须先确保模型已安装（调用前检查 getEmbedInstallStatus）。
  */
 export async function encodeTexts(texts: string[]): Promise<number[][]> {
@@ -447,6 +604,73 @@ export async function encodeTexts(texts: string[]): Promise<number[][]> {
     console.warn("[m3e-small] encodeTexts failed:", (err as Error).message);
     return [];
   }
+}
+
+/**
+ * 严格版编码：失败【必须抛异常】，绝不静默返回空数组。
+ *
+ * 用途：角色记忆向量化 / 召回这类「拿不到向量就必须降级」的场景。
+ * 历史坑：encodeTexts 失败时返回 []，调用方带着全 -Infinity 的 queryVec 继续算余弦，
+ * 得到 Infinity/NaN 分数、排序退化成随机，日志却还打着 source:"vec"。
+ *
+ * 校验项：
+ * - 条数必须与入参一致；
+ * - 每条向量维度必须等于当前模型注册的 dim（维度不符说明模型与配置不匹配，
+ *   写进 vec 会变成读取侧解不出来的脏数据）。
+ */
+export async function encodeTextsStrict(texts: string[]): Promise<number[][]> {
+  if (!texts || texts.length === 0) return [];
+  await ensurePythonReady();
+  const vectors = await pythonRequest("encode", texts);
+  if (!Array.isArray(vectors) || vectors.length !== texts.length) {
+    throw new Error(`向量编码条数不符：期望 ${texts.length} 条，实际 ${Array.isArray(vectors) ? vectors.length : 0} 条`);
+  }
+  const dim = activeModel().dim;
+  for (let i = 0; i < vectors.length; i++) {
+    const vec = vectors[i];
+    if (!Array.isArray(vec) || vec.length !== dim) {
+      throw new Error(`向量维度不符（第 ${i} 条）：期望 ${dim}，实际 ${Array.isArray(vec) ? vec.length : 0}`);
+    }
+  }
+  return vectors;
+}
+
+/** 列出所有可选本地向量模型（供设置页下拉） */
+export function listLocalEmbedModels(): LocalEmbedModelInfo[] {
+  return LOCAL_EMBED_MODELS.map((m) => ({ ...m }));
+}
+
+/** 取当前生效的本地向量模型信息 */
+export function getActiveEmbedModel(): LocalEmbedModelInfo {
+  return { ...activeModel() };
+}
+
+/**
+ * 切换当前生效的本地向量模型。
+ *
+ * 行为：卸载已加载的 Python 子进程 + 清空安装状态缓存 + 清空意图 exemplar 向量，
+ * 让下一次 encode 重新按新模型加载。未注册的模型名直接抛错（不做静默回退，
+ * 否则用户以为换了模型，实际还在用老模型算向量）。
+ */
+export async function setActiveEmbedModel(modelName: string): Promise<LocalEmbedModelInfo> {
+  const target = String(modelName || "").trim();
+  if (!target) {
+    throw new Error("向量模型名不能为空");
+  }
+  if (!LOCAL_EMBED_MODELS.some((m) => m.name === target)) {
+    throw new Error(`未注册的本地向量模型：${target}`);
+  }
+  if (target === activeModelName) {
+    return { ...activeModel() };
+  }
+  // 先卸载旧模型进程，避免两个模型的 Python 子进程同时占内存
+  await unloadEmbed();
+  activeModelName = target;
+  cachedState = null;
+  exemplarVectors = null;
+  exemplarIntentMap = [];
+  dlog(`[m3e-small] 已切换本地向量模型 → ${target}（dim=${activeModel().dim}）`);
+  return { ...activeModel() };
 }
 
 // ============================================================================
@@ -556,11 +780,11 @@ export async function resetInstallState(): Promise<void> {
   cachedState = null;
   activeInstallPromise = null;
   try {
-    await fsp.unlink(STATE_FILE);
+    await fsp.unlink(stateFile());
   } catch { /* ignore */ }
 }
 
-/** 安装 m3e-small（sentence-transformers + 模型文件） */
+/** 安装当前生效的本地向量模型（sentence-transformers + 模型文件） */
 export async function installEmbed(onProgress: (msg: string, percent?: number) => void): Promise<void> {
   if (activeInstallPromise) return activeInstallPromise;
   activeInstallPromise = _installEmbed(onProgress);
@@ -569,46 +793,56 @@ export async function installEmbed(onProgress: (msg: string, percent?: number) =
 
 async function _installEmbed(onProgress: (msg: string, percent?: number) => void): Promise<void> {
   installAbortFlag = false;
-  await writeState({ status: "installing", startedAt: Date.now(), message: "开始安装 m3e-small..." });
-  onProgress("开始安装 m3e-small...", 0);
+  const model = activeModel();
+  await writeState({ status: "installing", startedAt: Date.now(), message: `开始安装 ${model.label}...` });
+  onProgress(`开始安装 ${model.label}...`, 0);
 
   try {
-    // 步骤 1: 检查 sentence-transformers
-    onProgress("检查 sentence-transformers...", 10);
+    // 步骤 1: 准备专用 venv（不要装进系统 Python：conda base / 受保护目录会因权限失败）
+    const venvOk = await ensureEmbedVenv((msg, percent) => onProgress(msg, percent));
+    if (installAbortFlag) throw new Error("INSTALL_ABORTED");
+    if (!venvOk) throw new Error(`创建/准备向量模型 venv 失败：${embedVenvDir()}`);
+
+    // 步骤 2: venv 里检查 sentence-transformers，缺失则安装
+    onProgress("检查 sentence-transformers...", 30);
     const stOk = await runPythonAsync(
       ["-c", "from sentence_transformers import SentenceTransformer; print('ok')"],
-      15000,
+      60000,
     );
     if (installAbortFlag) throw new Error("INSTALL_ABORTED");
 
     if (!stOk) {
-      onProgress("正在安装 sentence-transformers（首次需下载依赖，约 100MB）...", 20);
-      // 统一用 `python -m pip`：跨平台一致，且避免 PATH 上找不到独立 pip 可执行文件
-      // --break-system-packages: Debian/Ubuntu 系（PEP 668）禁止 pip 直接写系统 Python，
-      // 服务器（Python 3.14）不带该参数会报 externally-managed-environment 退出码 1。
-      // Windows 的 pip 不认识该参数会报错，所以失败后去掉参数重试一次。
+      onProgress("正在安装 sentence-transformers（含 torch，首次约数百 MB）...", 35);
+      // venv 内不需要 --break-system-packages；仍保留一次不带参数的严格形态，
+      // 便于在 Debian/Ubuntu 这类把 venv 也当「外部管理」的镜像里兜底。
       const pipBase = await getPipCmd();
       let pipOk = await runCommandAsync(
         pipBase,
-        ["-m", "pip", "install", "sentence-transformers", "--quiet", "--no-cache-dir", "--break-system-packages"],
-        600000,
+        ["-m", "pip", "install", "sentence-transformers", "--quiet", "--no-cache-dir"],
+        1800000,
         onProgress,
       );
       if (!pipOk) {
         pipOk = await runCommandAsync(
           pipBase,
-          ["-m", "pip", "install", "sentence-transformers", "--quiet", "--no-cache-dir"],
-          600000,
+          ["-m", "pip", "install", "sentence-transformers", "--quiet", "--no-cache-dir", "--break-system-packages"],
+          1800000,
           onProgress,
         );
       }
-      if (!pipOk) throw new Error("pip install sentence-transformers 失败");
+      if (!pipOk) throw new Error("pip install sentence-transformers 失败（详见后端日志）");
+      // 装完再验证一次，避免 pip 报成功但 import 失败
+      const verifyOk = await runPythonAsync(
+        ["-c", "from sentence_transformers import SentenceTransformer; print('ok')"],
+        60000,
+      );
+      if (!verifyOk) throw new Error("sentence-transformers 已安装但 import 失败，请检查 Python 环境");
     }
     onProgress("sentence-transformers 已就绪", 40);
 
-    // 步骤 2: 下载 m3e-small 模型
-    await fsp.mkdir(MODELS_DIR, { recursive: true });
-    onProgress("正在下载 m3e-small 模型（约 400MB）...", 50);
+    // 步骤 3: 下载当前生效的本地向量模型
+    await fsp.mkdir(modelsDir(), { recursive: true });
+    onProgress(`正在下载 ${model.label} 模型（${model.note}）...`, 50);
 
     // 国内网络优先走 hf-mirror 镜像（env/.env.local 已有 HF_ENDPOINT 配置）
     const hfEndpoint = String(process.env.HF_ENDPOINT || "https://hf-mirror.com").trim() || "https://hf-mirror.com";
@@ -619,12 +853,12 @@ if not os.environ.get("HF_ENDPOINT"):
     os.environ["HF_ENDPOINT"] = "${hfEndpoint}"
 from huggingface_hub import snapshot_download
 
-dest = r"${MODELS_DIR.replace(/\\/g, "\\\\")}"
+dest = r"${modelsDir().replace(/\\/g, "\\\\")}"
 os.makedirs(dest, exist_ok=True)
 
 try:
     snapshot_download(
-        repo_id="${MODEL_NAME}",
+        repo_id="${activeModel().name}",
         local_dir=dest,
         local_dir_use_symlinks=False,
         allow_patterns=["*"],
@@ -634,7 +868,7 @@ except Exception as e:
     print(f"DOWNLOAD_ERROR: {e}", file=sys.stderr)
     sys.exit(1)
 `;
-    const dlScriptPath = path.join(EMBED_ROOT, "_download.py");
+    const dlScriptPath = path.join(embedRoot(), "_download.py");
     await fsp.writeFile(dlScriptPath, dlScript, "utf8");
 
     const dlOk = await runPythonAsync([dlScriptPath], 600000);
@@ -648,7 +882,7 @@ except Exception as e:
       );
       await fsp.writeFile(dlScriptPath, altScript, "utf8");
       const altOk = await runPythonAsync([dlScriptPath], 600000);
-      if (!altOk) throw new Error("模型下载失败，请检查网络或手动放置模型到 " + MODELS_DIR);
+      if (!altOk) throw new Error("模型下载失败，请检查网络或手动放置模型到 " + modelsDir());
     }
     onProgress("模型下载完成", 80);
 
@@ -658,8 +892,8 @@ except Exception as e:
       throw new Error("模型文件未找到，下载可能不完整");
     }
 
-    await writeState({ status: "installed", version: MODEL_NAME, message: "m3e-small 安装完成" });
-    onProgress("安装完成！m3e-small 已就绪", 100);
+    await writeState({ status: "installed", version: model.name, message: `${model.label} 安装完成` });
+    onProgress(`安装完成！${model.label} 已就绪`, 100);
     dlog("[m3e-small] 安装完成，模型目录:", modelDir);
   } catch (err) {
     const msg = (err as Error).message;

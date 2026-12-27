@@ -1,8 +1,8 @@
 import { normalizePersistedVoiceConfig } from "@/lib/voiceGateway";
 import {DebugLogUtil} from "@/utils/debugLogUtil";
 
-export type ExternalModelConfigType = "text" | "image" | "voice" | "voice_design" | "voice_clone" | "video";
-export type PersistedModelConfigType = "text" | "image" | "voice" | "video";
+export type ExternalModelConfigType = "text" | "image" | "voice" | "voice_design" | "voice_clone" | "video" | "embedding";
+export type PersistedModelConfigType = "text" | "image" | "voice" | "video" | "embedding";
 export type ModelReasoningEffort = "none" | "minimal" | "low" | "medium" | "high";
 
 function trimText(input: unknown): string {
@@ -35,6 +35,22 @@ function normalizeReasoningEffort(input: unknown): ModelReasoningEffort {
     return value;
   }
   return "minimal";
+}
+
+/**
+ * 规范化向量模型「维度」字段（t_config.dim）。
+ *
+ * 用途：向量模型（type=embedding）落库前统一校验维度。
+ * - 维度必须是正整数，且落在 8~8192 的合理区间（常见：512 / 1024 / 2048 / 3072）；
+ * - 非法值一律返回 null：宁可让读取侧走「无配置 → 默认本地模型」兜底，
+ *   也不允许用 0 / 负数 / NaN 去解码 BLOB（会算出越界读取或全 0 向量）。
+ */
+export function normalizeEmbeddingDim(input: unknown): number | null {
+  const value = Number(input);
+  if (!Number.isFinite(value)) return null;
+  const dim = Math.round(value);
+  if (dim < 8 || dim > 8192) return null;
+  return dim;
 }
 
 /** 语音合成「分段」模式允许的取值 */
@@ -86,9 +102,12 @@ export function toExternalModelConfigRow<T extends Record<string, any>>(row: T):
   reasoningEffort: ModelReasoningEffort | "";
   temperature: number;
   topP: number;
+  /** 向量模型维度（非 embedding 配置恒为 null） */
+  dim: number | null;
 } {
   const resolvedType = trimText(row.type).toLowerCase();
   const modelType = trimText(row.modelType).toLowerCase();
+  const dim = normalizeEmbeddingDim(row.dim);
 
   if (modelType === "voice_design") {
     return {
@@ -102,6 +121,7 @@ export function toExternalModelConfigRow<T extends Record<string, any>>(row: T):
       reasoningEffort: "",
       temperature: 0.3,
       topP: 0.5,
+      dim,
     };
   }
   if (modelType === "voice_clone") {
@@ -116,6 +136,7 @@ export function toExternalModelConfigRow<T extends Record<string, any>>(row: T):
       reasoningEffort: "",
       temperature: 0.3,
       topP: 0.5,
+      dim,
     };
   }
   const externalType = (resolvedType || "text") as ExternalModelConfigType;
@@ -130,6 +151,7 @@ export function toExternalModelConfigRow<T extends Record<string, any>>(row: T):
     reasoningEffort: externalType === "text" ? normalizeReasoningEffort(row.reasoningEffort) : "",
     temperature: externalType === "text" ? normalizeTemperature(row.temperature) : 0.3,
     topP: externalType === "text" ? normalizeTopP(row.topP) : 0.5,
+    dim,
   };
 }
 
@@ -147,6 +169,8 @@ export function normalizeExternalModelConfig(input: {
   reasoningEffort?: unknown;
   temperature?: unknown;
   topP?: unknown;
+  /** 向量模型维度（仅 type=embedding 有意义） */
+  dim?: unknown;
 }): {
   persistedType: PersistedModelConfigType;
   externalType: ExternalModelConfigType;
@@ -162,6 +186,8 @@ export function normalizeExternalModelConfig(input: {
   reasoningEffort: ModelReasoningEffort;
   temperature: number;
   topP: number;
+  /** 向量模型维度；非 embedding 类型恒为 null */
+  dim: number | null;
 } {
   const requestedType = trimText(input.type).toLowerCase();
   const manufacturer = trimText(input.manufacturer);
@@ -176,6 +202,8 @@ export function normalizeExternalModelConfig(input: {
   const reasoningEffort = normalizeReasoningEffort(input.reasoningEffort);
   const temperature = normalizeTemperature(input.temperature);
   const topP = normalizeTopP(input.topP);
+  // 维度只在 embedding 类型下有意义；其他类型一律落 null，避免脏值被误读
+  const dim = requestedType === "embedding" ? normalizeEmbeddingDim(input.dim) : null;
 
   if (requestedType === "voice_design") {
     return {
@@ -193,6 +221,7 @@ export function normalizeExternalModelConfig(input: {
       reasoningEffort,
       temperature,
       topP,
+      dim,
     };
   }
 
@@ -212,6 +241,7 @@ export function normalizeExternalModelConfig(input: {
       reasoningEffort,
       temperature,
       topP,
+      dim,
     };
   }
 
@@ -237,6 +267,28 @@ export function normalizeExternalModelConfig(input: {
       reasoningEffort,
       temperature,
       topP,
+      dim,
+    };
+  }
+
+  // 向量模型：modelType 固定为 embedding，避免前端漏传导致与 text 类型混淆
+  if (requestedType === "embedding") {
+    return {
+      persistedType: "embedding",
+      externalType: "embedding",
+      model,
+      baseUrl,
+      apiKey,
+      manufacturer,
+      modelType: "embedding",
+      inputPricePer1M,
+      outputPricePer1M,
+      cacheReadPricePer1M,
+      currency,
+      reasoningEffort,
+      temperature,
+      topP,
+      dim,
     };
   }
 
@@ -256,5 +308,6 @@ export function normalizeExternalModelConfig(input: {
     reasoningEffort,
     temperature,
     topP,
+    dim,
   };
 }

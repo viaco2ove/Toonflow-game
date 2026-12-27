@@ -2,7 +2,7 @@ import express from "express";
 import { z } from "zod";
 import { validateFields } from "@/middleware/middleware";
 import { error, success } from "@/lib/responseFormat";
-import { getGameDb, toJsonText } from "@/lib/gameEngine";
+import { getGameDb, parseJsonSafe, toJsonText } from "@/lib/gameEngine";
 import { buildSessionMessageRevisitData, readSessionMessageRevisitData } from "@/modules/game-runtime/services/SessionService";
 import { DebugLogUtil } from "@/utils/debugLogUtil";
 
@@ -62,6 +62,21 @@ export default router.post(
           restoredState.turnState = {};
         }
         restoredState.turnState.canPlayerSpeak = true;
+      }
+
+      // ★ 界面偏好（深度回忆开关）不随剧情回滚：
+      //   下面会用旧快照整块覆盖 stateJson，若不显式搬过去，
+      //   用户会遇到"开了开关、回溯一步、开关自己关了"。
+      if (restoredState && typeof restoredState === "object") {
+        const currentState = parseJsonSafe<Record<string, any>>(session.stateJson, {}) || {};
+        const prevVars = currentState.vars;
+        const prevRecall = prevVars && typeof prevVars === "object" ? prevVars.speakerRecall : null;
+        if (prevRecall && typeof prevRecall === "object") {
+          if (!restoredState.vars || typeof restoredState.vars !== "object") {
+            restoredState.vars = {};
+          }
+          restoredState.vars.speakerRecall = prevRecall;
+        }
       }
 
       await db.transaction(async (trx: any) => {

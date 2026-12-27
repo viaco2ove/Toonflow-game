@@ -41,6 +41,11 @@ const NON_PROJECT_SCOPED_PATHS = new Set<string>([
   "/game/saveWorldBookEntry",
   "/game/importWorldBook",
   "/game/deleteWorldBookEntry",
+  // 角色记忆向量回填是全局维护动作（可选按 storyId 缩小范围），
+  // 请求体既没有 projectId/sessionId 也没有 worldId，落到下方「项目归属」兜底会误报 403。
+  // 路由内部已要求登录；这里只放行，不做项目归属判断。
+  "/game/roleMemoryVectorBackfill",
+  "/game/roleMemoryVectorBackfill/status",
 ]);
 
 function toPositiveInt(value: any): number | null {

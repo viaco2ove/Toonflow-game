@@ -9,12 +9,14 @@ const router = express.Router();
 export default router.post(
   "/",
   validateFields({
-    type: z.enum(["text", "video", "image", "voice", "voice_design", "voice_clone"]),
+    type: z.enum(["text", "video", "image", "voice", "voice_design", "voice_clone", "embedding"]),
     model: z.string(),
     baseUrl: z.string(),
     apiKey: z.string(),
     modelType: z.string(),
     manufacturer: z.string(),
+    // 向量模型维度（仅 type=embedding 有意义；非法值由 normalizeExternalModelConfig 落 null）
+    dim: z.union([z.number(), z.string()]).nullable().optional(),
     inputPricePer1M: z.union([z.number(), z.string()]).optional(),
     outputPricePer1M: z.union([z.number(), z.string()]).optional(),
     cacheReadPricePer1M: z.union([z.number(), z.string()]).optional(),
@@ -28,7 +30,7 @@ export default router.post(
     segmentChars: z.number().int().nullable().optional(),
   }),
   async (req, res) => {
-    const { type, model, baseUrl, apiKey, manufacturer, modelType, inputPricePer1M, outputPricePer1M, cacheReadPricePer1M, currency, reasoningEffort, temperature, topP, remark, segmentMode, segmentChars } = req.body;
+    const { type, model, baseUrl, apiKey, manufacturer, modelType, inputPricePer1M, outputPricePer1M, cacheReadPricePer1M, currency, reasoningEffort, temperature, topP, remark, segmentMode, segmentChars, dim } = req.body;
     const userId = Number((req as any)?.user?.id || 0);
     const normalized = normalizeExternalModelConfig({
       type,
@@ -44,6 +46,7 @@ export default router.post(
       reasoningEffort,
       temperature,
       topP,
+      dim,
     });
     // 分段配置规范化：非法值落 null，前端按默认（按标点符号/100字）兜底
     const segment = normalizeVoiceSegmentFields(segmentMode, segmentChars);
@@ -65,6 +68,8 @@ export default router.post(
       remark: remark || null,
       segmentMode: segment.segmentMode,
       segmentChars: segment.segmentChars,
+      // 向量模型维度：非 embedding 类型恒为 null
+      dim: normalized.dim,
       createTime: Date.now(),
       userId,
     });
@@ -74,6 +79,7 @@ export default router.post(
       inputManufacturer: manufacturer,
       persistedType: normalized.persistedType,
       modelType_result: normalized.modelType,
+      dim: normalized.dim,
     });
     res.status(200).send(success("新增成功"));
   },

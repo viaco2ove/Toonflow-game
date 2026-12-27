@@ -50,9 +50,10 @@ import { evaluateEventProgressByAi } from "@/modules/game-runtime/services/Event
 // ★ 冷启动兜底（bootstrapRoleMemoriesFromCards）
 import {
   bootstrapRoleMemoriesFromCards,
-  loadRoleMemoriesForSpeaker,
   persistRoleMemoryFacts,
   recallRoleMemories,
+  resolveRecallSourceTurnCap,
+  ROLE_MEMORY_RECALL_MATRIX,
 } from "@/modules/game-runtime/services/RoleMemoryService";
 import {
   resolveSpeakerModeDecision,
@@ -4183,6 +4184,19 @@ function buildOrchestratorSystemPrompt(
   return stripLegacyStoryMainPrefix(orchestratorPrompt);
 }
 
+/**
+ * 记忆使用规则段。
+ *
+ * ★ 常驻，不随"深度回忆"开关拼接：
+ *   开关只在开启时注入会让 system 前缀变一次，prefix cache 每切一次开关就整段失效；
+ *   常驻只失效一次，之后稳定。关闭时这段规则也无害 —— 那时本来就没有记忆块。
+ */
+const SPEAKER_MEMORY_USAGE_RULE = [
+  "[如何用记忆]",
+  "[角色专属记忆] 是你「记得的事」，用来决定你怎么反应。",
+  "不要复述它们，不要主动说「我记得你曾经…」，除非 [本轮动机] 明确要求你翻旧账。",
+].join("\n");
+
 // 组装角色发言器的系统提示词。
 function buildSpeakerSystemPrompt(speakerPrompt: string, compactMode = false, taskContext?: TaskContextPayload | null): string {
   // ★ P4: 任务模式额外加硬性约束，避免角色发言器发"主线剧情"台词
@@ -4207,6 +4221,7 @@ function buildSpeakerSystemPrompt(speakerPrompt: string, compactMode = false, ta
       "如果这一轮里既有动作/神态/场景描写，也有真正说出口的台词：描写必须单独放进一段小括号 `(...)`，真正台词放在括号外。",
       "小括号里的描写是展示用舞台提示，不属于可朗读台词；不要把整段都写成旁白。",
       "只推进当前这一小步，默认 40~80 字，最多 2 句。",
+      SPEAKER_MEMORY_USAGE_RULE,
       taskModeExtra,
     ].filter(Boolean).join("\n");
   }
@@ -4226,6 +4241,7 @@ function buildSpeakerSystemPrompt(speakerPrompt: string, compactMode = false, ta
     "8. 如果内容同时包含描写和角色真正说出口的台词：描写必须单独写成一段 `(...)`，真实台词放在下一段；不要把描写和台词混成一整段。",
     "9. 只有括号外的内容算台词；括号内只能放动作、神态、镜头或气氛描写。",
     "10. 本阶段禁止 JSON、禁止代码块、禁止字段名；只返回最终展示给用户的一段正文。",
+    SPEAKER_MEMORY_USAGE_RULE,
     taskModeExtra,
   ].filter(Boolean).join("\n\n");
 }
@@ -4902,6 +4918,18 @@ function buildAiNarrativePlanResult(input: {
   throw createRuntimeModelError("orchestrator", "模型返回结构无效或缺少可执行的角色编排");
 }
 
+/**
+ * 读取会话级「深度回忆」开关（state.vars.speakerRecall.enabled）。
+ *
+ * 只从会话 state 读，不接受前端随请求传 —— 否则前端状态没同步时这一轮会走另一档预算，
+ * 表现为"开关是亮的但记忆条数没变"这种极难复现的问题。
+ */
+function readSpeakerRecallEnabled(state: JsonRecord): boolean {
+  const vars = asRecord((state as any)?.vars);
+  const recall = asRecord(vars?.speakerRecall);
+  return recall?.enabled === true;
+}
+
 // 调用模型生成当前角色的具体台词或旁白正文。
 export async function runStorySpeakerContent(input: {
   userId: number;
@@ -5170,30 +5198,43 @@ export async function runStorySpeakerContent(input: {
     memoryFacts: payloadMemoryFacts,
     memorySummary: payloadMemorySummary,
     // ★ P1+P2: 角色专属记忆
-    // - fast/compact 模式：跳过（省延迟）
-    // - 标准模式：P2 向量召回优先（用记忆事实作 query），失败降级 P1 SQL 排序
-    // - 上限 3 条/200 token，防止挤占 L0/L1 预算
+    // - 关：维持改造前的档位（fast / compact 不查，standard 3 条 / 200 字），零回归
+    // - 开：fast / compact 也查，配额按 ROLE_MEMORY_RECALL_MATRIX 放大
     roleSpecificMemories: undefined,
   };
+  const speakerRecallEnabled = readSpeakerRecallEnabled(input.state);
+  const recallBudget = !speakerRecallEnabled
+    ? ROLE_MEMORY_RECALL_MATRIX.off
+    : useFastSpeakerPrompt
+      ? ROLE_MEMORY_RECALL_MATRIX.onFast
+      : compactMode
+        ? ROLE_MEMORY_RECALL_MATRIX.onCompact
+        : ROLE_MEMORY_RECALL_MATRIX.onStandard;
+  const shouldRecallRoleMemory = speakerRecallEnabled || (!compactMode && !useFastSpeakerPrompt);
   // 单独异步召回，避免 payload 整体 async 导致后续调用方类型错配
-  if (!compactMode && !useFastSpeakerPrompt) {
+  if (shouldRecallRoleMemory) {
     const speakerName = normalizeScalarText(input.currentRole.name);
     const storyId = String(input.world?.id || "");
     const recallQueries = payloadMemoryFacts.length
       ? payloadMemoryFacts
       : [payloadMemorySummary].filter(Boolean);
-    // ★ 回溯保护用全局消息 ID 水位（lastMessageId 单调递增，回溯时自动回退）
-    const sourceTurnCap = (input.state as any)?.lastMessageId ?? null;
+    // ★ 回溯保护用全局消息 ID 水位（recentMessages 最大 id > state.memoryCursor），
+    //   回溯删消息后自动变小；不再去猜并不存在的 state.lastMessageId。
+    const sourceTurnCap = resolveRecallSourceTurnCap({
+      state: input.state as Record<string, any>,
+      recentMessages: input.recentMessages,
+    });
+    // ★ 这里不再套外层 .catch：recallRoleMemories 内部已吞异常并按同一水位降级，
+    //   外层 catch 永远等不到 reject（历史死代码）。
     const rows = await recallRoleMemories({
       storyId,
       speakerName,
       recallQueries,
       sourceTurnCap,
-      limit: 3,
-      tokenBudget: 200,
-    }).catch(() =>
-      loadRoleMemoriesForSpeaker({ storyId, speakerName, limit: 8, sourceTurnCap })
-    );
+      limit: recallBudget.limit,
+      charBudget: recallBudget.charBudget,
+      maxCandidates: recallBudget.maxCandidates,
+    });
     // ★ 去重：[角色记忆事实] 已经把本轮记忆讲过一遍了，
     //   t_role_memory 里那些是同一个源头（记忆凝练）写进去的，很可能就是同一句话。
     //   再注入一次等于同一条信息占两处注意力，纯浪费 token —— 只补增量部分。
@@ -6556,6 +6597,15 @@ export async function refreshStoryMemoryBestEffort(input: {
    *   调用方有就传，没有时从 state.sessionId 兜底；都拿不到则留空（不影响写表）。
    */
   sessionId?: string;
+  /**
+   * ★ 回溯水位（全局消息 ID，单调递增）。
+   *
+   * 之前这里写的是 state.lastMessageId —— 但 state 里根本没有这个键（实测全空），
+   * 导致 t_role_memory.sourceTurn 全表 NULL、发言器的回溯保护完全失效。
+   * 现在改为调用方透传（后台刷新链路手上就有 params.lastMessageId），
+   * 没传时从 recentMessages 的最大 messageId / state.memoryCursor 兜底。
+   */
+  lastMessageId?: number | null;
 }): Promise<MemoryManagerResult | null> {
   const recentMessages = Array.isArray(input.recentMessages) ? input.recentMessages.filter(Boolean) : [];
   if (!recentMessages.length) return null;
@@ -6604,14 +6654,18 @@ export async function refreshStoryMemoryBestEffort(input: {
     }
     applyMemoryResultToState(input.state, memory);
     // ★ 所有触发路径汇聚到这里统一写 t_role_memory（此时参数卡已 apply，bootstrap 能读到最新值）
+    // ★ 回溯截止线必须用全局单调递增的消息 ID，不能用 chapterProgress.eventIndex
+    //   （跨章节会重置、自由章节不推进）。
+    //   取值优先级：调用方透传的 lastMessageId > 本批 recentMessages 的最大 id > state.memoryCursor。
+    const persistSourceTurn = Number(input.lastMessageId || 0) > 0
+      ? Number(input.lastMessageId)
+      : resolveRecallSourceTurnCap({ state: input.state, recentMessages });
     scheduleRoleMemoryPersist({
       sessionId: normalizeScalarText(input.sessionId || input.state?.sessionId),
       world: input.world,
       state: input.state,
       memory,
-      // 回溯截止线必须用全局单调递增的消息 ID，不能用 chapterProgress.eventIndex
-      //（跨章节会重置、自由章节不推进）
-      sourceTurn: Number(input.state?.lastMessageId || 0) || null,
+      sourceTurn: persistSourceTurn,
     });
     const nextPlayerCard = asRecord(asRecord(input.state.player).parameterCardJson);
     const nextNpcBag = asRecord(input.state.npcs);
@@ -6672,6 +6726,8 @@ export function triggerStoryMemoryRefreshInBackground(input: {
   debugRuntimeKey?: string;
   /** ★ 会话 ID，透传给 refreshStoryMemoryBestEffort 用于 t_role_memory 落表追溯 */
   sessionId?: string;
+  /** ★ 本批消息的最大消息 ID（回溯水位），落 t_role_memory.sourceTurn */
+  lastMessageId?: number | null;
   onResolved?: ((memory: MemoryManagerResult, stateSnapshot: JsonRecord) => Promise<void> | void) | null;
 }): Promise<void> {
   const recentMessages = (Array.isArray(input.recentMessages) ? input.recentMessages : []).map((item) => ({
@@ -6694,6 +6750,7 @@ export function triggerStoryMemoryRefreshInBackground(input: {
         state: stateSnapshot,
         recentMessages,
         sessionId: input.sessionId,
+        lastMessageId: input.lastMessageId ?? null,
       });
       if (!memory) return;
 
@@ -6713,6 +6770,7 @@ export function triggerStoryMemoryRefreshInBackground(input: {
       state: stateSnapshot,
       recentMessages,
       sessionId: input.sessionId,
+      lastMessageId: input.lastMessageId ?? null,
     });
     if (!memory) return;
 
