@@ -1499,6 +1499,116 @@ export async function synthesizeReferenceAudioFromMode(options: {
   return { audioPath: await writeCloneReadyReference(persistedBuffer, inferAudioExt(sourceUrl || persistedPath)) };
 }
 
+// 流式语音预览（裸 PCM 流）
+/**
+ * 流式语音合成通道：边合成边把 PCM 推给前端
+ *
+ * 用途：语音模型「调用模式」选为「流式」时，前端不再等后端把整段音频落盘成 URL，
+ * 而是直接 POST 到这里，每收到一块 PCM 就丢进播放队列 —— 首包即出声。
+ *
+ * 约束（与上游能力对齐）：
+ * - 只有小米 mimo-v2.5-tts（预置音色）支持真流式；
+ *   voicedesign / voiceclone 官方流式尚未上线（推理完一次性返回），这里直接拒绝，
+ *   让前端自动回落非流式通道；
+ * - 流式音频规格固定 PCM16LE / 24kHz / 单声道，响应头会把采样率告诉前端；
+ * - 客户端断开（用户打断）时通过 AbortController 终止上游请求，避免白算。
+ */
+router.post(
+  "/previewStream",
+  validateFields({
+    configId: z.number().optional().nullable(),
+    text: z.string(),
+    mode: z.enum(["text", "clone", "mix", "prompt_voice"]).optional(),
+    voiceId: z.string().optional().nullable(),
+  }),
+  async (req, res) => {
+    const { configId, text, mode = "text", voiceId } = req.body;
+    try {
+      const userId = Number((req as any)?.user?.id || 0);
+      const persistedConfig = await getRuntimeStoryVoiceConfig(userId, configId);
+      if (!persistedConfig) {
+        return res.status(400).send(error("语音模型配置不存在"));
+      }
+      const normalizedConfig = normalizePersistedVoiceConfig({
+        manufacturer: persistedConfig.manufacturer,
+        modelType: persistedConfig.modelType,
+        model: persistedConfig.model,
+        baseUrl: persistedConfig.baseUrl,
+      });
+      const config = { ...persistedConfig, ...normalizedConfig };
+      const manufacturer = String(config.manufacturer || "").trim().toLowerCase();
+      const model = String(config.model || "").trim();
+      const voice = String(voiceId || "").trim() || "mimo_default";
+      const textValue = String(text || "").trim();
+
+      if (manufacturer !== "xiaomimimo") {
+        return res.status(400).send(error("当前语音模型不支持流式调用，请改用非流式"));
+      }
+      if (model !== "mimo-v2.5-tts") {
+        // 音色设计 / 音色复刻的官方流式未上线，stream 只是"推理完一次性返回"，没有收益
+        return res.status(400).send(error("该模型暂不支持真正的流式输出，请改用非流式"));
+      }
+      if (mode !== "text") {
+        return res.status(400).send(error("流式调用仅支持预置音色（文本模式）"));
+      }
+      if (!textValue) {
+        return res.status(400).send(error("待合成文本不能为空"));
+      }
+
+      // 先回响应头，前端拿到 200 就可以建播放队列，不必等第一块音频
+      res.status(200);
+      res.setHeader("Content-Type", "audio/L16;rate=24000;channels=1");
+      res.setHeader("X-Audio-Format", "pcm16");
+      res.setHeader("X-Audio-Sample-Rate", "24000");
+      res.setHeader("X-Audio-Channels", "1");
+      res.setHeader("Cache-Control", "no-store");
+      // 反向代理（nginx 等）默认会攒包，显式关闭缓冲才能真正边收边播
+      res.setHeader("X-Accel-Buffering", "no");
+      res.flushHeaders?.();
+
+      // 客户端断开（用户打断播放）时终止上游，避免继续计费/占带宽
+      const controller = new AbortController();
+      let finished = false;
+      req.on("close", () => {
+        if (!finished) controller.abort();
+      });
+
+      const { synthesizeXiaomiMimoTtsStream } = await import("@/lib/xiaomiMimoVoice");
+      const result = await synthesizeXiaomiMimoTtsStream({
+        apiKey: String(config.apiKey || "").trim(),
+        baseUrl: String(config.baseUrl || "").trim(),
+        model,
+        text: textValue,
+        voice,
+        signal: controller.signal,
+        // 每收到一块就直接写进响应体，Node 会按 chunked 立刻发给浏览器
+        onChunk: (chunk) => {
+          if (!finished && !res.writableEnded) res.write(chunk);
+        },
+      });
+      finished = true;
+      console.log("[voice] previewStream 完成", {
+        configId: Number(config.id || 0),
+        model,
+        voice,
+        textLength: textValue.length,
+        chunkCount: result.chunkCount,
+        pcmBytes: result.pcmBuffer.length,
+      });
+      res.end();
+    } catch (err) {
+      const message = summarizePreviewError(err);
+      console.error("[voice] previewStream failed", message);
+      if (res.headersSent) {
+        // 已经开始推流：只能中断连接，让前端识别为"流异常"并回落非流式
+        res.end();
+      } else {
+        res.status(500).send(error(u.error(err).message || "流式语音合成失败"));
+      }
+    }
+  },
+);
+
 // 语音预览
 router.post(
   "/",

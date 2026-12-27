@@ -3,7 +3,7 @@ import u from "@/utils";
 import { z } from "zod";
 import { success } from "@/lib/responseFormat";
 import { validateFields } from "@/middleware/middleware";
-import { normalizeExternalModelConfig, normalizeVoiceSegmentFields } from "@/lib/modelConfigType";
+import { normalizeExternalModelConfig, normalizeVoiceCallMode, normalizeVoiceSegmentFields } from "@/lib/modelConfigType";
 const router = express.Router();
 
 export default router.post(
@@ -29,9 +29,11 @@ export default router.post(
     // 语音合成「分段」配置：punctuation=按标点符号 / chars=按字数；仅 tts 类型有意义
     segmentMode: z.enum(["punctuation", "chars"]).nullable().optional(),
     segmentChars: z.number().int().nullable().optional(),
+    // 语音合成「调用模式」：stream=流式（边合成边返回音频）/ non_stream=非流式；仅 tts 类型有意义
+    callMode: z.enum(["stream", "non_stream"]).nullable().optional(),
   }),
   async (req, res) => {
-    const { id, type, model, baseUrl, apiKey, manufacturer, modelType, inputPricePer1M, outputPricePer1M, cacheReadPricePer1M, currency, reasoningEffort, temperature, topP, remark, segmentMode, segmentChars, dim } = req.body;
+    const { id, type, model, baseUrl, apiKey, manufacturer, modelType, inputPricePer1M, outputPricePer1M, cacheReadPricePer1M, currency, reasoningEffort, temperature, topP, remark, segmentMode, segmentChars, callMode, dim } = req.body;
     const userId = Number((req as any)?.user?.id || 0);
     const normalized = normalizeExternalModelConfig({
       type,
@@ -51,6 +53,8 @@ export default router.post(
     });
     // 分段配置规范化：非法值落 null，前端按默认（按标点符号/100字）兜底
     const segment = normalizeVoiceSegmentFields(segmentMode, segmentChars);
+    // 调用模式规范化：非法值落 null，读取侧按非流式处理
+    const normalizedCallMode = normalizeVoiceCallMode(callMode);
 
     await u.db("t_config").where({ id, userId }).update({
       type: normalized.persistedType,
@@ -69,6 +73,7 @@ export default router.post(
       remark: remark || null,
       segmentMode: segment.segmentMode,
       segmentChars: segment.segmentChars,
+      callMode: normalizedCallMode,
       // 向量模型维度：非 embedding 类型恒为 null
       dim: normalized.dim,
     });

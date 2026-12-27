@@ -78,6 +78,21 @@ export function normalizeVoiceSegmentFields(
   return { segmentMode: normalizedMode, segmentChars: normalizedChars };
 }
 
+/** 语音合成「调用模式」允许的取值：stream=流式 / non_stream=非流式 */
+export type VoiceCallMode = "stream" | "non_stream";
+
+/**
+ * 规范化语音合成「调用模式」配置字段（t_config.callMode）
+ *
+ * 用途：addModel / updateModel 落库前统一校验：
+ * - 仅接受 "stream"（流式）/ "non_stream"（非流式），其他值存 null
+ * - null 表示未配置，读取侧一律按非流式处理（存量配置行为不变）
+ */
+export function normalizeVoiceCallMode(input: unknown): VoiceCallMode | null {
+  const mode = trimText(input).toLowerCase();
+  return mode === "stream" || mode === "non_stream" ? mode : null;
+}
+
 export function isVoiceDesignModelConfig(input: {
   type?: unknown;
   modelType?: unknown;

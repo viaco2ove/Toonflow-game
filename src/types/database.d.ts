@@ -94,6 +94,7 @@ export interface t_config {
   'apiKey'?: string | null;
   'baseUrl'?: string | null;
   'cacheReadPricePer1M'?: number | null;
+  'callMode'?: string | null;
   'createTime'?: number | null;
   'currency'?: string | null;
   'dim'?: number | null;
