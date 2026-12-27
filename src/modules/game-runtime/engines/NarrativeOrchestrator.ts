@@ -2078,6 +2078,39 @@ function buildOrchestratorPromptStats(payload: OrchestratorPromptPayload, compac
   });
 }
 
+/**
+ * 构造「兜底召回 query」：本轮没有记忆事实/摘要时，用现场上下文拼检索词。
+ *
+ * 为什么需要它：向量召回的 query 原来只取 `payloadMemoryFacts`（记忆凝练产出），
+ * 两者都空时 recallQueries 就是 [] → 没有东西可编码 → queryVec 为 null →
+ * 整条语义召回链路直接降级成 SQL 按 importance/时间取最新 3 条。
+ * 实测 story 51 每次发言日志都是 `queries:0 / sql_fallback_no_embed`，
+ * 也就是"开着深度回忆，实际上一次语义检索都没做过"。
+ *
+ * 拼法：每条都带说话人名字（记忆内容几乎都含主体名，名字进 query 能把
+ * 「关于这个人的行」整体抬上来），再分别叠加本轮动机、当前事件、
+ * 用户本轮输入，给 max pooling 三个互补的语义方向。
+ */
+export function buildSpeakerRecallFallbackQueries(input: {
+  speakerName: string;
+  motive?: unknown;
+  currentEventSummary?: unknown;
+  playerMessage?: unknown;
+  limit?: number;
+}): string[] {
+  const speaker = normalizeScalarText(input.speakerName);
+  if (!speaker) return [];
+  const motive = shortText(normalizeScalarText(input.motive), 80);
+  const eventSummary = shortText(normalizeScalarText(input.currentEventSummary), 80);
+  const playerMessage = shortText(normalizeScalarText(input.playerMessage), 60);
+  const queries = [
+    [speaker, motive].filter(Boolean).join("："),
+    [speaker, eventSummary].filter(Boolean).join("："),
+    playerMessage ? `${speaker}：${playerMessage}` : "",
+  ].filter((item) => item && item !== speaker);
+  return uniqueTextList(queries, Math.max(1, Number(input.limit || 3)));
+}
+
 // 把角色发言链路里的上下文拆成可读统计块，方便直接对比快路由和标准路由的 prompt 体积。
 function buildSpeakerPromptStats(payload: SpeakerPromptPayload, compactMode: boolean): PromptStatRow[] {
   const speakerCurrentEventIndexLine = payload.currentEventIndex != null ? `index:${payload.currentEventIndex}` : "";
@@ -5605,9 +5638,20 @@ export async function runStorySpeakerContent(input: {
   if (shouldRecallRoleMemory) {
     const speakerName = normalizeScalarText(input.currentRole.name);
     const storyId = String(input.world?.id || "");
-    const recallQueries = payloadMemoryFacts.length
+    // ★ 召回 query 的三级来源：记忆事实 → 记忆摘要 → 现场上下文兜底。
+    //   前两级都空时必须兜底，否则 recallQueries=[] → 无法编码 → 整条向量链路静默降级成
+    //   "按重要性取最新 3 条"，等于开了深度回忆却没做任何语义检索（实测 24 轮全是这种情况）。
+    const recallQueriesFromMemory = payloadMemoryFacts.length
       ? payloadMemoryFacts
       : [payloadMemorySummary].filter(Boolean);
+    const recallQueries = recallQueriesFromMemory.length
+      ? recallQueriesFromMemory
+      : buildSpeakerRecallFallbackQueries({
+        speakerName,
+        motive: input.motive,
+        currentEventSummary: promptCurrentEventSummary,
+        playerMessage: input.playerMessage,
+      });
     // ★ 回溯保护用全局消息 ID 水位（recentMessages 最大 id > state.memoryCursor），
     //   回溯删消息后自动变小；不再去猜并不存在的 state.lastMessageId。
     const sourceTurnCap = resolveRecallSourceTurnCap({
@@ -5624,6 +5668,8 @@ export async function runStorySpeakerContent(input: {
       limit: recallBudget.limit,
       charBudget: recallBudget.charBudget,
       maxCandidates: recallBudget.maxCandidates,
+      // 供日志区分：true 表示本轮 query 是现场上下文兜底拼的，不是记忆凝练产出
+      queriesFromFallback: !recallQueriesFromMemory.length,
     });
     // ★ 去重：[角色记忆事实] 已经把本轮记忆讲过一遍了，
     //   t_role_memory 里那些是同一个源头（记忆凝练）写进去的，很可能就是同一句话。

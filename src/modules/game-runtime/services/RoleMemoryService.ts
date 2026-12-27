@@ -339,12 +339,38 @@ function applyRoleMemoryScopeFilter(
 }
 
 /**
+ * 统计一批记忆里「关于自己」的条数（subjectType=npc_self 且 subjectId=说话人）。
+ *
+ * 为什么单独抽出来：召回日志里 own 是最关键的一个数——
+ * own=0 就意味着这一轮角色完全没读到自己的记忆（实测有过这种静默失效），
+ * 光看 picked=3 完全看不出问题。
+ */
+function countOwnMemories(rows: RoleMemoryRow[], speakerName: string): number {
+  const name = String(speakerName || "");
+  if (!name) return 0;
+  return rows.filter(
+    (r) => r.subjectType === "npc_self" && String(r.subjectId || "") === name,
+  ).length;
+}
+
+/**
  * 发言器读取（SQL 兜底 / 无向量时的降级路径）：
  * 说话人可见的记忆 = 自己的 + 关于用户的 + 全局的。
  * sourceTurn 过滤保证回溯后只能读到回溯点之前的记忆，防止"穿越"。
  *
+ * ★ 两个排序/配额上的修正（实测 story 51 暴露的问题）：
+ *   1. 三级排序补 id DESC：同一批凝练写入的多行 createdAt 完全相同
+ *      （如 22:41:38 一口气写了 4 行），只按 createdAt 排时同值行先后由存储顺序决定，
+ *      "取最新 N 条"实际变成"随机取 N 条"，实测把说话人自己的记忆挤掉了。
+ *   2. 保底一条「关于自己」（ensureOwnMemory）：兜底路径没有语义相关性，
+ *      只能靠规则排序，而 own 记忆通常写得更早、importance 也不更高，
+ *      纯按 importance/createdAt 排序会长期被 user/world 行挤出去，
+ *      表现为"开了深度回忆，角色最该知道自己的状态却没读到"。
+ *
  * @param sourceTurnCap 全局消息 ID 上限（用 resolveRecallSourceTurnCap 统一解析），
  *                      undefined/null 表示无限制（自由发言等场景）。
+ * @param ensureOwnMemory 是否保底 1 条「关于自己」的记忆，默认 true；
+ *                        仅在 limit >= 2 且结果里一条 own 都没有时生效。
  */
 export async function loadRoleMemoriesForSpeaker(params: {
   storyId: string | number;
@@ -354,22 +380,46 @@ export async function loadRoleMemoriesForSpeaker(params: {
   sourceTurnCap?: number | null;
   /** 重要性阈值，默认 2（保住冷启动事实） */
   importanceMin?: number;
+  /** 是否保底 1 条「关于自己」的记忆（SQL 兜底专用，默认 true） */
+  ensureOwnMemory?: boolean;
 }): Promise<RoleMemoryRow[]> {
   try {
     const db = getGameDb();
     const storyId = String(params.storyId || "");
     if (!storyId || !db || !params.speakerName) return [];
     const limit = Math.min(Math.max(Number(params.limit || 8), 1), 12);
-    const q = applyRoleMemoryScopeFilter(db("t_role_memory"), {
+    const importanceMin = params.importanceMin ?? ROLE_MEMORY_MIN_IMPORTANCE;
+    // 每次都要新建 query：knex 的 builder 复用时条件会累积，不能用同一个 q 跑两次
+    const buildBaseQuery = () => applyRoleMemoryScopeFilter(db("t_role_memory"), {
       storyId,
       speakerName: params.speakerName,
       sourceTurnCap: params.sourceTurnCap,
-      importanceMin: params.importanceMin ?? ROLE_MEMORY_MIN_IMPORTANCE,
+      importanceMin,
     });
-    const rows: RoleMemoryRow[] = await q
+    let rows: RoleMemoryRow[] = await buildBaseQuery()
       .orderBy("importance", "desc")
       .orderBy("createdAt", "desc")
+      // ★ 三级排序：并列时按 id 倒序，保证同批次写入的行顺序稳定（见函数注释）
+      .orderBy("id", "desc")
       .limit(limit);
+
+    // ★ 保底一条「关于自己」：只在兜底路径补，向量路径由语义分数自然决定
+    const ensureOwn = params.ensureOwnMemory !== false;
+    const hasOwn = rows.some(
+      (r) => r.subjectType === "npc_self" && String(r.subjectId || "") === params.speakerName,
+    );
+    if (ensureOwn && limit >= 2 && !hasOwn) {
+      const [ownRow] = await buildBaseQuery()
+        .where({ subjectType: "npc_self", subjectId: params.speakerName })
+        .orderBy("createdAt", "desc")
+        .orderBy("id", "desc")
+        .limit(1);
+      if (ownRow) {
+        // 替换掉排序最末的一条，保持总条数不变（不放大注入预算）
+        rows = [...rows.slice(0, limit - 1), ownRow];
+      }
+    }
+
     // 异步更新命中计数，不阻塞
     void db("t_role_memory")
       .whereIn("id", rows.map((r) => Number(r.id || 0)).filter(Boolean))
@@ -464,6 +514,11 @@ export async function recallRoleMemories(params: {
   maxCandidates?: number;
   /** 重要性阈值 */
   importanceMin?: number;
+  /**
+   * recallQueries 是否由兜底规则拼出来的（而非记忆事实/摘要）。
+   * 只用于日志区分：开显示「实际用的是兜底 query 做的语义召回」。
+   */
+  queriesFromFallback?: boolean;
 }): Promise<RoleMemoryRow[]> {
   const {
     storyId,
@@ -500,14 +555,17 @@ export async function recallRoleMemories(params: {
       embedDim = provider.dim;
       providerName = provider.name;
       if (recallQueries.length) {
-        const vectors = await Promise.all(recallQueries.map((q) => provider.encode([q])));
+        // ★ 一次批量编码（provider.encode 契约：入参 string[]，出参与入参顺序一一对应）。
+        //   原来是 Promise.all 逐条 encode，兜底 query 变成常态后每条都要一次往返，
+        //   本地 Python 服务上 3 条并发比一次批量多花 2 次 HTTP 往返。
+        const vectors = await provider.encode(recallQueries);
         // max pooling across queries
         const pooled = new Array(embedDim).fill(-Infinity);
         for (const v of vectors) {
-          if (!v || !v[0] || v[0].length !== embedDim) continue;
+          if (!v || v.length !== embedDim) continue;
           embeddedCount += 1;
           for (let i = 0; i < embedDim; i++) {
-            if (v[0][i] > pooled[i]) pooled[i] = v[0][i];
+            if (v[i] > pooled[i]) pooled[i] = v[i];
           }
         }
         if (embeddedCount > 0) queryVec = pooled;
@@ -535,6 +593,8 @@ export async function recallRoleMemories(params: {
         embedMs: Date.now() - startedAt,
         source: "sql_fallback_no_embed",
         queries: recallQueries.length,
+        // 兜底路径里「关于自己」的条数：用于验证 own 保底是否真的生效
+        own: countOwnMemories(rows, speakerName),
         provider: providerName || null,
         providerError: providerError || null,
       }));
@@ -660,6 +720,10 @@ export async function recallRoleMemories(params: {
       provider: providerName,
       dim: embedDim,
       dimMismatch,
+      // 向量路径不强制保底 own，这里只是可观测量：own=0 说明语义上确实没相关自述记忆
+      own: countOwnMemories(picked, speakerName),
+      // true = recallQueries 是兜底规则拼的（本轮没有记忆事实/摘要），不是记忆凝练产出
+      queriesFallback: params.queriesFromFallback === true,
     }));
 
     return picked;
