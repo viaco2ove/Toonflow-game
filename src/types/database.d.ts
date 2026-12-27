@@ -1,4 +1,4 @@
-// @db-hash 1a60053863db79624443c2245d21aaa5
+// @db-hash 310e3c9b1259927f6794d9a7b8905cc6
 //该文件由脚本自动生成，请勿手动修改
 
 export interface knex_migrations {
