@@ -20,7 +20,7 @@ import { getPromptByCode } from "@/lib/promptHelper";
 import { scanPluginCommands, findPluginByCommand, executePluginAction, getAllPluginCommands } from "@/lib/PluginExecutor";
 import { getPluginDir, loadPluginManifestFromFile } from "@/lib/pluginRegistry";
 import { applyFieldSurvivalWriteback } from "@/lib/pluginWriteback";
-import { removePluginData } from "@/lib/plugins/PluginSessionDataService";
+import { removePluginData, setPluginData, setHotPluginState } from "@/lib/plugins/PluginSessionDataService";
 import { abandonActiveFreeChapterTaskEvent, createTaskFromUserRequest, ensureFreeTaskMiniGameState, isActiveFreeTaskDoing, readActiveFreeTaskState } from "@/modules/game-runtime/services/FreeChapterTaskService";
 import { analyzeIntent, analyzeIntentWithAiFallback, type IntentResult } from "@/modules/game-runtime/agents/intentAnalyzer";
 import { resolveIntentAnalysisTiming } from "@/modules/game-runtime/services/agentRuntimeParams";
@@ -5864,6 +5864,28 @@ const RULEBOOKS: Record<string, MiniGameRulebook> = {
       );
       const pluginState = asRecord(initResult.state) || {};
       const actions = Array.isArray(initResult.actions) ? initResult.actions.map(String) : [];
+      // ★ 修「选人界面闪一下 → 直接弹复活/结算界面」：
+      //   旧实现只把 init 的初始态写进 story stateJson 的 session.public_state.plugin_state，
+      //   没有重置 t_plugin_session_data 的权威 plugin_state（及其内存热态）。
+      //   新局第一拍 /plugin/tick 走 executePluginActionWithState → 优先读内存热态 →
+      //   读到上一局遗留的 state（例如 phase=over）→ entry.tick 在 phase !== "playing"
+      //   时原样返回旧 state → 前端选人界面刚出现就被旧结算态覆盖。
+      //   这里用本次 init 的结果重置权威状态：先清旧值（DB + 内存），再落新的初始态。
+      //   注意：scope 的 sessionId 必须是故事会话 id（ctx.sessionId）；
+      //   setup 的形参 sessionId 是本次小游戏会话 id（mg_plugin_...），不是同一个。
+      const storySessionId = scalarText((ctx as any)?.sessionId);
+      if (pluginId && Number(ctx?.userId) > 0 && storySessionId) {
+        const stateScope = { userId: Number(ctx.userId), sessionId: storySessionId, pluginId };
+        try {
+          await removePluginData(stateScope, "plugin_state");
+          if (Number(initResult.code ?? 0) === 0 && Object.keys(pluginState).length > 0) {
+            await setPluginData(stateScope, "plugin_state", pluginState);
+            setHotPluginState(stateScope, pluginState);
+          }
+        } catch (e) {
+          console.warn("[story:mini_game:plugin] 重置 plugin_state 失败（新局可能沿用旧状态）", e);
+        }
+      }
       // ★ 角色候选（参展 / 观战 / 敌对）与用户参数卡：
       //   实时类插件（2.5D 动作游戏）需要用户的技能、物品、金钱、经验作为输入。
       const roles = buildMiniGameRoleOptions(ctx?.state, String(sessionId || ""));
