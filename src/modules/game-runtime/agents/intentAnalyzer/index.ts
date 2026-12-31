@@ -76,6 +76,18 @@ export async function analyzeIntentWithAiFallback(
       path: "fallback",
     };
   }
+  // ★ 显式 # 命令保护：能走到这里说明快路径 detectCommand() 没命中任何任务命令
+  //   （如插件/小游戏命令 #末日车队、#退出 等）。这类 "#xxx" 绝不能再交给 AI 分类，
+  //   否则 AI 会把 "#xxx" 当成用户要创建的任务名，返回 create_task 误建自由任务。
+  if (message.startsWith("#")) {
+    return {
+      intent: "normal_dialog",
+      confidence: 1.0,
+      params: {},
+      reasoning: `快路径: "#" 开头命令未命中任务命令，跳过 AI 意图分类`,
+      path: "fallback",
+    };
+  }
   const result = await analyzeIntentWithAi(ctx);
   return {
     intent: result.intent as IntentLabel | IntentType,
