@@ -6575,7 +6575,19 @@ export async function handleMiniGameTurn(input: MiniGameControllerInput): Promis
   // ★ 任务态判定要同时看 vars.activeFreeTask（status=doing），
   //   否则参数卡 activeTaskId 与 vars 不一致时，任务中的正常发言会被当成新意图去分类。
   const hasActiveTask = !!activeTaskIdForGate || isActiveFreeTaskDoing(state);
-  if (!hasActiveGame && !hasActiveTask) {
+  // ★ 显式小游戏命令（已注册小游戏的 triggerTags / 插件 manifest command，如 #末日车队）
+  //   必须优先于 AI 意图分类：否则 AI 慢路径会把 "#末日车队" 误判成 create_task
+  //   （实测 confidence 0.82 直接创建自由任务，截断了本应走到 setup() 的小游戏路径）。
+  //   detectGameTrigger 只认动态扫描到的已注册命令（scanPluginCommands），不硬编码任何游戏/插件名。
+  const explicitGameCommand = !!input.playerMessage
+    && input.playerMessage.trim().startsWith("#")
+    && !isForceQuitMiniGameCommand(input.playerMessage)
+    && !isMiniGameCatalogCommand(input.playerMessage)
+    && !isSellCommand(input.playerMessage);
+  const explicitGameTrigger = explicitGameCommand
+    ? await detectGameTrigger(input.playerMessage, input.recentMessages, root, input.userId)
+    : null;
+  if (!explicitGameTrigger && !hasActiveGame && !hasActiveTask) {
     // ★ 快路径：跳过标记 "." 或超短消息(≤2字且不以 # 开头)直接判定为 normal_dialog，
     //   避免对无实质内容的消息白白浪费一次 AI 意图分类调用（~3-5s）。
     const trimmedMsg = String(input.playerMessage || "").trim();
@@ -6676,7 +6688,7 @@ export async function handleMiniGameTurn(input: MiniGameControllerInput): Promis
   if (!isForceQuitMiniGameCommand(input.playerMessage)
       && !isMiniGameCatalogCommand(input.playerMessage)
       && !isSellCommand(input.playerMessage)) {
-    const restartDetected = await detectGameTrigger(
+    const restartDetected = explicitGameTrigger || await detectGameTrigger(
       input.playerMessage, input.recentMessages, root, input.userId,
     );
     if (restartDetected) {
