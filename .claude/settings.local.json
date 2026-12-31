@@ -9,5 +9,8 @@
     ]
   },
   "outputStyle": "default",
-  "prefersReducedMotion": true
+  "prefersReducedMotion": true,
+  "disabledMcpjsonServers": [
+    "serena"
+  ]
 }

@@ -1,6 +1,20 @@
 # ToonflowJS API
 
 > 参考 [TavoJS API](https://docs.tavoai.dev/cn/guides/javascript-api/) 设计，面向 Toonflow 互动故事游戏的 JavaScript 插件接口。
+>
+> ## ★ 2026-12-31 现状订正（本文大部分是**设计稿**，落地形态与文中不同）
+>
+> | 文中说法 | 现状 |
+> |---|---|
+> | 插件入口脚本（`entry.js`）在 iframe / 主页面沙箱里跑，宿主注入 `toonflow` / `toon` / `plugin` 全局对象与 `onLoad(ctx)` / `onUnload` 钩子 | **未采用**。前端入口是 `ui/game.html`（vite 单文件产物），iframe 内**没有**宿主注入的全局对象与生命周期钩子；`entry.js` 只服务后端 |
+> | `toonflow.minigame.*` / `toonflow.command.*` / `toonflow.assets.*` 等接口 | 多数「规划中/部分实现」；**实际落地的只有数据通道**：`toonflowJsApi.pluginData.{get,set,list,remove}`（iframe → `postMessage tf_plugin_data` → 宿主代发 `POST /plugin/data`，结果带 `reqId` 原路回 iframe） |
+> | 与宿主/后端交互 | 走 `postMessage`：`tf_plugin_tick` / `tf_plugin_action` / `tf_plugin_chat` / `tf_plugin_loaded`（上行），`tf_plugin_state` / `tf_plugin_data` / `tf_plugin_tick_halted`（下行）；iframe 无 JWT，宿主代发 HTTP `/plugin/tick` 或 WS `/plugin/realtime` |
+> | §5.2 manifest 示例 | `specVersion` / `permissions` / `name`+`description` 的 `{fallback}` 对象 / `minigame.fullscreen` **宿主都不读**（`name`/`description` 是字符串）；有效字段见 [插件设计.md](../插件设计.md) 附录 B，真实样例见 `plugins/convoy-doomsday/manifest.json` |
+>
+> 通信协议与动作分流见 [插件前端运行时层.md](./插件前端运行时层.md) §6.3~§6.5；
+> manifest 声明语义见插件仓
+> [`插件manifest声明与宿主消费.md`](../../../../../toonflow-game-plugins/md/curr_design/plugins_docs/插件补充/插件manifest声明与宿主消费.md)。
+> 本文保留作为**接口设计愿景**，写新插件请以 iframe + `postMessage` + `toonflowJsApi.pluginData` 为准。
 
 ---
 
@@ -458,37 +472,41 @@ toonflow-field-survival/
     └── game.html
 ```
 
-### 5.2 manifest.json
+### 5.2 manifest.json（★ 2026-12-31 订正为真实生效字段）
 
 ```json
 {
-  "specVersion": 1,
   "id": "com.toonflow.minigame-field-survival",
-  "name": { "fallback": "野外生存" },
+  "name": "野外生存",
   "version": "1.0.0",
   "author": "Toonflow",
-  "description": { "fallback": "荒野求生小游戏，测试你的生存技能！" },
+  "description": "荒野求生小游戏，测试你的生存技能！",
+  "main": "entry.ts",
   "entry": "entry.js",
-  "permissions": ["game_state", "ui"],
+  "toonflow-game-app-ver": "1.0.37",
   "contributes": {
     "minigame": {
       "type": "survival",
       "title": "野外生存",
       "width": 400,
       "height": 600,
-      "fullscreen": false,       // 静态默认值；插件运行时可通过 toonflow.minigame.setFullscreen(true) 动态切换全屏
-      "entry": "ui/game.html"
+      "entry": "ui/game.html",
+      "interaction": "realtime",
+      "protocol": {
+        "immediateActions": ["init", "start", "tick", "move", "attack"],
+        "slowActions": ["sys_chat", "ai_fresh_sprite"]
+      }
     },
     "sidebar": [
-      {
-        "id": "field-survival-start",
-        "label": "🎮 野外生存",
-        "icon": "gamepad"
-      }
+      { "id": "field-survival-start", "label": "野外生存", "command": "#野外生存" }
     ]
   }
 }
 ```
+
+> ⚠️ 原文示例里的 `specVersion` / `permissions` / `name`+`description` 的 `{fallback}` 对象 / `minigame.fullscreen`
+> **宿主当前都不读**；`sidebar[].command` 必须以 `#` 开头才会被 `scanPluginCommands` 扫描。
+> `interaction` 由网页端拼成 `?interaction=`；`protocol` 决定后端锁策略与前端动作分流。
 
 ### 5.3 entry.js
 

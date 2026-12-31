@@ -2,7 +2,20 @@
 
 > `ctx`、`plugin`、`api` 所有接口的完整类型定义。
 > 与现有代码完全对齐：`useToonflowStore.ts`、`ScenePlay.vue`、`MiniGameController.ts`、`gameEngine.ts`。
-> 最后更新：2026-09-21
+> 最后更新：2026-12-31
+>
+> ## ★ 2026-12-31 现状订正
+>
+> - **§一 ~ §五（`ctx` / `api` / `bus` / `plugin` / `entry.py`）是早期设计稿，当前实现未采用**：
+>   前端不是「宿主注入 ctx 沙箱给 entry.js」，而是 **iframe（`ui/game.html`）+ `postMessage`（`tf_plugin_*`）**，
+>   宿主代发 HTTP `/plugin/tick` 或 WS `/plugin/realtime`；`entry.py` 已废弃。
+>   这些章节保留只为追溯设计演化，**不要照着写新插件**。
+> - **§八（`ctx.tsApi`）已按当前代码重写**：`pluginData.getTemplate`、第三参 `aiConfigKey`、
+>   `PluginAiChannel` 完整输入输出契约、插件侧 `pluginAgentClient` 范式、两段式异步受理。
+> - 宿主 `PluginAgentRunner` 已删除（2026-12-04）；**没有「宿主已注册的插件 agent」**，
+>   也没有「统一 15s 超时 `AGENT_TIMEOUT_MS`」——超时由插件传 `timeoutMs`（缺省 text 60s / image 150s）。
+> - 当前有效字段与能力声明见 [插件设计.md](../插件设计.md) 附录 B 与插件仓
+>   [`插件manifest声明与宿主消费.md`](../../../../../toonflow-game-plugins/md/curr_design/plugins_docs/插件补充/插件manifest声明与宿主消费.md)。
 
 ---
 
@@ -772,66 +785,114 @@ def on_state_change(
 
 ---
 
-## 八、后端插件 API：`ctx.tsApi`（插件调宿主）
+## 八、后端插件 API：`ctx.tsApi`（插件调宿主）★ 2026-12-31 重写
 
-> 注入方式：`PluginExecutor.executePluginAction` 在调 `handle_action` 前挂上
+> 注入方式：`PluginExecutionContext` / `PluginExecutor` 在调 `handle_action` 前挂上
 > `ctx.tsApi = buildToonflowTsApi({ userId, sessionId, pluginId })`。
-> 文件：`src/lib/plugins/toonflowTsApi.ts`
+> 文件：`src/lib/plugins/toonflowTsApi.ts`（数据）+ `src/lib/plugins/PluginAiChannel.ts`（AI）
 
 ```ts
 interface ToonflowTsApi {
   /** 插件会话数据（t_plugin_session_data） */
   pluginData: {
-    get(dataKey: string): Promise<any>;          // 无数据返回 null
+    get(dataKey: string): Promise<any>;            // 当前会话；无数据返回 null
+    getTemplate(dataKey: string): Promise<any>;    // ★ sessionId="all" 命名空间；模板不存在返回 null
     set(dataKey: string, value: unknown): Promise<void>;
     list(): Promise<string[]>;
     remove(dataKey: string): Promise<void>;
   };
-  /** 插件专属 agent（真实大模型） */
+  /** ★ 插件唯一 AI 能力（通用通道，宿主不含任何插件业务） */
   agent: {
     run(
-      agentName: string,
-      input: Record<string, unknown>
+      agentName: string,                          // 仅日志标识，不参与路由
+      input: PluginAiInput,
+      aiConfigKey?: string                        // 缺省 "storyMiniGameModel"
     ): Promise<{ ok: boolean; output?: Record<string, any>; error?: string }>;
   };
 }
 ```
 
+> **2026-12-04 整改**：宿主 `PluginAgentRunner.ts`（按插件业务 agent 名硬编码白名单）**已整体删除**。
+> 现在没有任何「宿主已注册的插件 agent」；`agentName` 传什么都只是日志里的 caller 名。
+
 ### 8.1 pluginData 用法
 
 ```ts
-// entry.ts
-const map = await ctx.tsApi.pluginData.get("map_data");     // 读地图包
-await ctx.tsApi.pluginData.set("shop_goods", goods);        // 存商城物资
+const map  = await ctx.tsApi.pluginData.get("map_data");            // 当前会话
+const tpl  = await ctx.tsApi.pluginData.getTemplate("map_visual:<故事名>");  // all 命名空间
+await ctx.tsApi.pluginData.set("shop_goods", goods);
 ```
 
-- 作用域：`(userId, sessionId, pluginId, dataKey)`；
-- **`sessionId = "all"` 为跨会话共享**（宿主前端 `toonflowJsApi.pluginData` 传 `sessionId:"all"` 同样生效），
-  用于放地图包、物资表这类**与具体会话无关**的资源（game.md「地图数据可独立安装」）；
-- 前端侧：`toonflowJsApi.pluginData.*` → postMessage `tf_plugin_data` → 宿主代发 `POST /plugin/data`，
-  结果带 `reqId` 原路回 iframe（Promise 对账）。
+- 作用域：`(userId, sessionId, pluginId, dataKey)`；**`sessionId="all"` 为跨会话共享**。
+- ⚠️ **`get` 只读当前会话的行**。CLI `plugin_session_data -u` 播种的模板写在 `all` → 必须 `get` + `getTemplate` 双通道
+  （顺序：故事隔离 key → 老全局 key；会话 → `all`），参考 convoy `ensureChainDefs`。
+- 大对象（base64 图）**不要长住 state**：走资产外置（`sprite_asset:<id>` / `convoy_img:<key>`），state 只留短引用。
+- 前端侧：`toonflowJsApi.pluginData.*` → postMessage `tf_plugin_data` → 宿主代发 `POST /plugin/data`，结果带 `reqId` 原路回 iframe。
 
-### 8.2 agent.run 用法与已注册 agent
+### 8.2 `agent.run` 输入契约（`PluginAiInput`）
+
+| 字段 | 通道 | 说明 |
+|---|---|---|
+| `channel` | 两者 | `"text"`（缺省）/ `"image"` |
+| `systemPrompt` | 两者 | **插件自带提示词**。与 `promptCode` 二选一；两者都空 → `ok:false`（"systemPrompt 缺失：宿主不持有插件提示词，插件必须自带（或传宿主持有的 promptCode）"） |
+| `promptCode` | 两者 | 仅限**宿主自身持有**的通用提示词（走宿主注册表）。插件私有提示词必须自带 |
+| `userPrompt` | text | 必填，插件自己拼业务上下文；空 → `ok:false` |
+| `parseJson` | text | `"object"` = 提取 `{...}`；`"any"` = `{...}` 或 `[...]`；**缺省 = 不解析，原文 `{text}`** |
+| `prompt` | image | 必填，画面描述 |
+| `imageBase64` / `refImages` | image | 参考图（data:URL / http(s) / 裸 base64），**≤3 张**，`imageBase64` 优先；统一转 PNG。带图失败自动降级文生图重试 → `output.refDropped=true` + `note` |
+| `style` | image | 画风提示，拼进 prompt |
+| `size` | image | `"1K"`（缺省）/ `"2K"` / `"4K"` |
+| `aspectRatio` | image | 缺省 `"1:1"` |
+| `matting` | image | `true` → 生成后调宿主通用抠图（`storyAvatarMattingModel` 槽位）；未配置/失败 → 保留原图，`output.matting="skipped"`，**永不阻断** |
+| `timeoutMs` | 两者 | 缺省 text 60s / image 150s，下限 3000 |
+
+**输出**
+
+| 通道 | `output` |
+|---|---|
+| text（无 `parseJson`） | `{ text: 原文 }` |
+| text（`parseJson`） | 解析后的对象/数组；**解析失败 → `ok:false` 且 `output:{ text: 原文 }`**（插件可二次兜底） |
+| image | `{ image: dataURL, prompt, source:"ai", matting: "skipped"\|厂商名, refDropped?, note? }` |
+
+**模型配置 key**
+
+| key | 用途 |
+|---|---|
+| `storyMiniGameModel` | `agent.run` 缺省 |
+| `storyOrchestratorModel` | 剧情/编排类（群聊编排器、发言器、新鲜实体） |
+| `storyImageModel` | image 通道**优先**取它（`u.getPromptAi("storyImageModel")`），取不到才回退 `aiConfigKey` |
+| `storyAvatarMattingModel` | 抠图（宿主内部） |
+
+**宿主侧通用处理（与业务无关）**
+
+- text：`u.ai.text.invoke({ plainTextOutput: true, messages:[system,user] })` —— 拿原始文本自己提取。
+- image：`u.ai.image({ prompt, imageBase64, size, aspectRatio, resType:"b64" })`；**大图压缩**（>300KB 且压得更小才动）：
+  JPEG q90、最长边 1600 —— 否则 1~3MB base64 会把 pluginData 通道/落库拖超时。
+- JSON 提取只做**语法级**容错（剥 ``` 围栏、截取 `{...}` / `[...]`），不做业务校验。
+
+### 8.2.1 插件侧标准写法（业务全在插件仓）
 
 ```ts
-const r = await ctx.tsApi.agent.run("task-speaker-agent", {
-  npcId, npcName, npcCard, isNeutral, userText, lastResp,
-  mode: "response" | "options",
-  context: { storyDigest, playerLevel },
-});
-if (!r.ok) { /* 写 state.chatResult{ ok:false, error } 回推，不要伪造内容 */ }
+// src/agents/pluginAgentClient.ts
+async function aiChannel(context, input, aiConfigKey?, caller = "") {
+  const run = context?.tsApi?.agent?.run;
+  if (!run) return { ok: false, error: "宿主未接入 AI（agent 通道不可用）" };
+  return run(caller || "plugin-ai-channel", input, aiConfigKey);
+}
+
+export async function pluginAgentRun(context, agentName, input) {
+  if (name === "<旧业务 agent 名>") { /* 拼 userPrompt → aiChannel → extractJson → sanitize/merge/fallback */ }
+  if (name === "<sprite 生图>")     { /* channel:"image" + matting 决策 */ }
+  if (input?.channel === "image" || input?.prompt != null) return aiChannel(context, { channel:"image", ...input }, input.aiConfigKey, name);
+  if (input?.systemPrompt) return aiChannel(context, { channel:"text", systemPrompt, userPrompt, parseJson, timeoutMs }, input.aiConfigKey, name);
+  return { ok: false, error: `未知插件 agent: ${name}（宿主已不认识插件 agent 名，请在插件 pluginAgentClient 内实现）` };
+}
 ```
 
-| agentName | 入参 | 出参 | 兜底 |
-|---|---|---|---|
-| `field-survival-map-gener` | `{ storyDigest, currentMap?, changeSummary? }` | `{ ok, output: 地图JSON }` | ✅ `fallbackMap` |
-| `field-survival-shop-gener` | `{ storyDigest, worldBookDigest, playerCard }` | `{ ok, output:{ goods:[…] } }` | ❌ |
-| `task-speaker-agent` | `{ npcId, npcName, npcCard, isNeutral, userText, lastResp, mode, context }` | `{ ok, output:{ text } }` | ❌ 不伪造台词 |
-
-- 统一 15s 超时（`AGENT_TIMEOUT_MS`）；
-- 默认模型配置 key：`storyMiniGameModel`（`runPluginAgent(name, input, aiConfigKey)` 第三参可覆盖）；
-- 注册新 agent 见 [插件Agent设计指南.md](./插件Agent设计指南.md) §10.4；
-- 完整对话链路契约见 [插件对话链路设计.md](./插件对话链路设计.md)。
+- **保留旧 agent 名当"业务分支标签"是允许的**（convoy 保留了 `field-survival-*` / `task-speaker-agent`），但路由发生在**插件内**。
+- 参考实现：`plugins/convoy-doomsday/src/agents/{pluginAgentClient,groupOrchestrator,freshAgents,plugins.prompts}.ts`。
+- 详细范式与踩坑见插件仓
+  [`插件AI通道与插件侧Agent.md`](../../../../../toonflow-game-plugins/md/curr_design/plugins_docs/插件补充/插件AI通道与插件侧Agent.md)。
 
 ### 8.3 异步结果回推约定（必读）
 
@@ -839,7 +900,7 @@ if (!r.ok) { /* 写 state.chatResult{ ok:false, error } 回推，不要伪造内
 任何**耗时 > 1 帧**的结果都不要指望从回包拿：
 
 ```ts
-// entry.ts：结果写进 state，由宿主下一次推送带回
+// ① 单条结果：写进 state，由宿主下一次推送带回
 s.chatResult = { reqId, ok: true, mode, speaker, text };   // 失败也要写 { ok:false, error }
 await persistSys(ctx, s);
 ```
@@ -849,3 +910,24 @@ await persistSys(ctx, s);
 sendTick("sys_chat", { reqId, /* … */ });
 const res = await waitChatResult(reqId, 45000);
 ```
+
+**② 多并发长任务（生图 / 长文 / 群聊编排）：两段式受理**（convoy 范式）
+
+```ts
+// handle_action 薄壳
+if (ASYNC_ACTION_NAMES.has(action) && !params?.__fromAsync) {
+  const id = opId || `op_${Date.now()}_${rand}`;
+  state.pendingOps[id] = { op: action, status: "running", at: Date.now() };  // 上限 64，超限删最旧
+  state.forceSync = true;                 // 受理这一拍就落库，别等 O2 的 2s
+  kickAsync(id, action, params, state, context);
+  return { code: 0, message: "ok", state, response: `已受理：${action}`,
+           data: { opId: id, accepted: true, op: action } };
+}
+const r = await handle_action_inner(action, params, state, context);
+(r.state as any).__respOpId = opId;       // ★ 每个回包都要写（无 opId 写空串）
+return r;
+```
+
+后台跑完写 `state.pendingOps[opId] = { op, status:"done"|"failed", response, code, error }`，前端按 `opId` 取回。
+
+> ⚠️ `__respOpId` 必须由 entry 自己写（2026-12-30 修复）：前端只看「回执序号前进」会在**并发回执**下认错归属。

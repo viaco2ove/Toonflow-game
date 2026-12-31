@@ -2,7 +2,15 @@
 
 > AI Agent 如何理解插件、如何编排插件行为、如何与插件状态交互。
 > 与 `NarrativeOrchestrator`、`MiniGameIntentService`、`MiniGameController` 完全对齐。
-> 最后更新：2026-10-05（新增第十章：插件专属 agent / 角色发言器）
+> 最后更新：2026-12-31（第十章按「插件侧 agent」重写）
+>
+> ## ★ 2026-12-31 现状订正
+>
+> - **前九章基于 `entry.py` 的 `get_trigger_prompt()` / `get_intent_prompt()` / `apply_action()`** —— `entry.py` 已废弃，
+>   这些章节描述的是**宿主 AI 如何理解插件**的设计脉络，**不是当前插件后端形态**（当前是 `entry.ts` + `handle_action`）。
+> - **第十章已重写**：宿主 `PluginAgentRunner.ts` 已删除（2026-12-04），「在宿主注册插件专属 agent / 改 `plugins.prompts.ts` /
+>   改完必须重启后端」全部作废；现在插件自带提示词与业务逻辑，走宿主通用通道 `PluginAiChannel`。
+> - 宿主 `agents/plugins.prompts.ts` **不在宿主仓**（已随 PluginAgentRunner 一起移除）；插件提示词在插件仓 `src/agents/plugins.prompts.ts`。
 
 ---
 
@@ -396,59 +404,90 @@ MP不足时：提示用户"MP不足，该技能需要XX点MP"
 
 ---
 
-## 十、插件专属 agent（插件自己调大模型）
+## 十、插件侧 agent（插件自己调大模型）★ 2026-12-31 重写
 
-> 完整契约见 **[插件对话链路设计.md](./插件对话链路设计.md)**，本节只讲「如何注册与使用」。
+> 完整契约见 **[插件API参考.md](./插件API参考.md) §8** 与插件仓
+> [`插件AI通道与插件侧Agent.md`](../../../../../toonflow-game-plugins/md/curr_design/plugins_docs/插件补充/插件AI通道与插件侧Agent.md)。
+>
+> **本章 2026-12-04 前的版本写的是「在宿主注册插件专属 agent」（改宿主 `plugins.prompts.ts` +
+> `PluginAgentRunner.ts`，改完重启后端）——该实现已整体删除，下面内容为当前形态。**
 
 前面九章讲的是**宿主 AI 如何理解插件**；本章反过来：**插件自己主动调大模型**。
 
 ### 10.1 与宿主 AI 的区别
 
-| | 宿主 AI（NarrativeOrchestrator） | 插件专属 agent |
+| | 宿主 AI（NarrativeOrchestrator） | 插件侧 agent |
 |---|---|---|
-| 谁发起 | 玩家在聊天框说话 | 插件运行时（`entry.ts` / 插件前端动作） |
-| 谁编排 | 编排器 + 流式语音 | 无编排，直接 `u.ai.text.invoke` |
-| 输出 | 旁白/台词，进 `t_sessionMessage` | 由插件自己决定（写插件数据 / 回推 state） |
+| 谁发起 | 玩家在聊天框说话 | 插件运行时（`entry.ts` 里的 action） |
+| 谁编排 | 编排器 + 流式语音 | 插件自己（可自建编排器，见 10.4） |
+| 走哪条路 | 宿主 AI 链路 | **宿主通用通道 `PluginAiChannel`**（text / image / matting） |
+| 输出 | 旁白/台词，进 `t_sessionMessage` | 由插件自己决定（写 state / pluginData / 回推前端） |
 | 落库 | 会话消息 | 不落消息，避免刷屏 |
+| 提示词 | 宿主注册表 | **插件自带**（`systemPrompt`）；宿主不持有插件提示词 |
 
 ### 10.2 调用方式
 
 ```ts
 // entry.ts（后端插件）
-const r = await ctx.tsApi.agent.run("task-speaker-agent", {
-  npcId, npcName, npcCard, isNeutral, userText, lastResp, mode,
-  context: { storyDigest, playerLevel },
-});
-// → { ok: true, output: { text: "…" } } | { ok: false, error: "…" }
+const r = await ctx.tsApi.agent.run("plugin-llm", {
+  channel: "text",                     // 缺省 text
+  systemPrompt: SPEAKER_SYSTEM_PROMPT, // ★ 插件自带提示词
+  userPrompt: buildUserPrompt(...),    // ★ 插件自己拼业务上下文
+  parseJson: "object",                 // ★ 要 JSON 必须显式传，否则拿到 {text}
+  timeoutMs: 25000,
+}, "storyOrchestratorModel");          // 第三参 = 模型配置 key
+// → { ok: true, output: {...} } | { ok: false, error: "…", output?: { text } }
 ```
 
-### 10.3 已注册的 agent
+- `agentName`（第一参）**仅作日志标识，不参与路由**；宿主不认识任何插件 agent 名。
+- `systemPrompt` 与 `promptCode` 二选一；两者都空 → `ok:false`「systemPrompt 缺失：宿主不持有插件提示词」。
+  `promptCode` 只能引用**宿主自己持有**的通用提示词。
+- image 通道：`{ channel:"image", prompt, imageBase64?|refImages?（≤3）, style, size, aspectRatio, matting }`。
+- 模型 key：缺省 `storyMiniGameModel`；编排/剧情类用 `storyOrchestratorModel`；image 通道宿主优先取 `storyImageModel`。
 
-| agentName | prompt code | 出入参 | 兜底 |
-|---|---|---|---|
-| `field-survival-map-gener` | `plugin-field-survival-map-gener` | JSON（地图） | ✅ `fallbackMap()` |
-| `field-survival-shop-gener` | `plugin-field-survival-shop-gener` | JSON（商品） | ❌ |
-| **`task-speaker-agent`** | `task-speaker-agent`（复用任务模式提示词） | **文本**（台词 / 3 选项） | ❌ 不伪造台词 |
+### 10.3 插件侧实现范式（业务全在插件仓）
 
-### 10.4 注册新 agent（三步，改完必须重启后端）
-
-```ts
-// ① src/agents/plugins.prompts.ts
-export const PLUGIN_AGENT_PROMPT_CODES = { /* … */ yourAgent: "plugin-your-agent" };
-export function pluginAgentPromptCode(name: string) {
-  switch (name) { /* … */ case "your-agent": return PLUGIN_AGENT_PROMPT_CODES.yourAgent; }
-}
-
-// ② src/lib/plugins/PluginAgentRunner.ts：加输入 interface + 分支
-//    JSON 型：extractJson + sanitize（可 fallback）；文本型：plainTextOutput + 剥围栏（不兜底）
-
-// ③ 提示词默认值写进 DEFAULT_PROMPTS（设置页 customValue 可覆盖）
+```
+plugins/<plugin>/src/agents/
+├─ plugins.prompts.ts    # 全部提示词常量
+├─ pluginAgentClient.ts  # pluginAgentRun(context, agentName, input)：旧 agent 名 → 业务逻辑 → 通用通道
+├─ groupOrchestrator.ts  # 编排器（只定发言顺序）+ 逐角色发言器
+└─ freshAgents.ts        # 信息生成 + 形象生图（matting）
 ```
 
-### 10.5 三条铁律
+- **保留旧 agent 名当"业务分支标签"是允许的**（convoy 保留了 `field-survival-*` / `task-speaker-agent`），
+  但路由发生在**插件内**；宿主看不到这些名字。
+- 兜底两条：`input.channel==="image"` 透传；`input.systemPrompt` 存在则按 text 透传；否则报「未知插件 agent」。
+- JSON 提取自己再实现一遍（`extractJson` / `extractJsonAny`），因为不声明 `parseJson` 时宿主只给原文。
+- 这些 `import` 会被 esbuild `--bundle` 内联进单文件 `entry.js`（**漏 `--bundle` → 开局永远超时**）。
 
-1. **超时必设**（`AGENT_TIMEOUT_MS = 15000`）：`/plugin/tick` 是高频接口，
-   agent 卡住会让 HTTP 请求长时间不返回，前端表现为「点了没反应」。
-2. **长耗时结果不要塞 HTTP 回包**：写 `state.xxxResult` + `reqId`，前端配对取回
-   （tick 回包会被下一帧 tick 的 state 推送覆盖）。
-3. **文本型 agent 不做兜底**：对话类宁可报错（前端显红色提示），也不要伪造台词/选项。
+### 10.4 值得照抄的两个模式
+
+**① 编排器 + 逐角色发言器（群聊）**
+
+> 教训：把所有台词一次生成 → 同一上下文产出 → 口吻/字数/结构雷同。
+
+| 角色 | 调用 | 职责 |
+|---|---|---|
+| 编排器 | 1 次 LLM（`parseJson:"object"` 必须显式传） | **只决定谁发言、什么顺序**，不写台词 |
+| 发言器 | **每角色 1 次独立 LLM** | 各自角色卡 + 群聊最新历史（含前面人刚说的话）→ 各自台词 |
+
+配套输出校验：id 必须是群成员、去重、限量、被 @ 点名者排第一（模型漏掉就直接补进名单并挤掉末位）。
+
+**② 生成类：信息 + 形象**
+
+- 信息：text + `parseJson:"object"` → `normalize*()` 做数量钳制 / 字段截断 / 枚举归一，**永不抛错**。
+- 形象：走**带抠图的 sprite 分支**（`matting:true` / 插件侧 `mattingMode: backend|chroma`）。
+  > 坑：走通用 image 透传分支**不带 matting** → 纯色底原样返回（2026-12-12 实测）。
+
+### 10.5 四条铁律
+
+1. **要 JSON 必须显式传 `parseJson`**：缺省是**原文直通**（`output={text}`），不传则 `out.speakers` 恒 undefined
+   —— 表现为「调用成功但结果为空」的静默失败（2026-12-10 实测：编排器 3s 返回 ok:true 但 `speakers=[]`）。
+2. **长耗时结果不要塞 HTTP 回包**：单条写 `state.xxxResult` + `reqId`；多并发用两段式受理
+   （`pendingOps` + `opId` + `forceSync` + `__respOpId`）。tick 回包会被下一帧 state 推送覆盖。
+3. **业务校验与兜底在插件侧，且不许让整局失败**：数量钳制、非法值纠正、fallback 数据；失败也要把结果写回 state。
+   对话类**不伪造台词**（宁可报错，前端显红色提示）。
+4. **超时自己设**（`timeoutMs`，缺省 text 60s / image 150s，下限 3s）：`/plugin/tick` 是高频接口，
+   长请求会占住对应锁 —— 该动作还必须声明进 `manifest.contributes.minigame.protocol.slowActions`，
+   否则走 fast 锁会把帧 tick 全挡住（画面冻结）。

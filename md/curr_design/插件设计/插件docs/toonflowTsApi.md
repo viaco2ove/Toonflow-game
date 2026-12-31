@@ -1,12 +1,27 @@
 # Toonflow TS API
 
-> 参考 [TavoJS API](https://docs.tavoai.dev/cn/guides/javascript-api/) 设计，面向 Toonflow 互动故事游戏的后端 Python 插件接口。
+> 参考 [TavoJS API](https://docs.tavoai.dev/cn/guides/javascript-api/) 设计，面向 Toonflow 互动故事游戏的后端插件接口。
+>
+> ## ★ 2026-12-31 现状订正（本文成文于 2026-09/10，多处已过期）
+>
+> | 原文 | 现状 |
+> |---|---|
+> | §1.2 / §2 用 **Python** 签名与 dict 描述 `handle_action` / `context` | 后端是 **TypeScript**（`entry.ts` → esbuild → `entry.js`），`entry.py` 已废弃 |
+> | §2.1 tsApi 缺 `getTemplate`、缺第三参 `aiConfigKey`、列「宿主已注册 agent」表 | 已有 `getTemplate`（`sessionId="all"` 命名空间）与 `aiConfigKey`；**宿主已删除 `PluginAgentRunner`，不存在任何「宿主已注册 agent」** |
+> | §5.2 标题「entry.py 编写模板」 | 模板本身是 TS，标题与注释里的 python 痕迹应忽略 |
+> | §7.1 `fetch('/api/miniGame/action')` | 真实链路：iframe `postMessage`（`tf_plugin_tick` / `tf_plugin_action`）→ 宿主代发 `POST /plugin/tick` 或 WS `/plugin/realtime` |
+> | §8「禁止 fs / http / fetch / child_process」 | **不是强制限制**：宿主未使用 `node:vm` 沙箱，entry 在**宿主进程内**以 Node ESM 运行、可用 Node 全部能力。安全边界靠插件来源可信 + 安装审核，**不要把这条当安全保证** |
+> | §9.1 / §10「`tsc -p tsconfig.json` 编译」 | **esbuild**：`--outfile=entry.js --bundle=true --format=esm --target=es2020`（`--bundle` 必须） |
+> | §9.1「entry.ts 底部自测 + `node entry.js`」 | 仍可用，但更推荐插件自带 `test-host/`（最简拟真 host）+ `*.test.mjs` |
+>
+> 权威细节在插件仓：[`插件AI通道与插件侧Agent.md`](../../../../../toonflow-game-plugins/md/curr_design/plugins_docs/插件补充/插件AI通道与插件侧Agent.md)、
+> [`插件manifest声明与宿主消费.md`](../../../../../toonflow-game-plugins/md/curr_design/plugins_docs/插件补充/插件manifest声明与宿主消费.md)。
 
 ---
 
 ## 一、概述
 
-Toonflow TS API 是 Toonflow 插件系统的后端 TypeScript API，供插件的 `entry.ts` 使用。每个插件的 `entry.py` 提供游戏逻辑、数据处理、AI 能力扩展等功能，与前端 minigame iframe 协同工作。
+Toonflow TS API 是 Toonflow 插件系统的后端 TypeScript API，供插件的 `entry.ts` 使用。每个插件的 `entry.ts`（esbuild 编译为 `entry.js`）提供游戏逻辑、数据处理、AI 能力扩展等功能，与前端 minigame iframe（`ui/game.html`）协同工作。
 
 ### 1.1 入口文件约定
 
@@ -19,74 +34,87 @@ Toonflow TS API 是 Toonflow 插件系统的后端 TypeScript API，供插件的
 | `on_disable(plugin_id)` | 禁用插件时调用 | 用户关闭插件时执行 |
 | `handle_action(action, params, state, context)` | **核心入口**，处理前端插件的请求 | 每次插件操作时调用 |
 
-### 1.2 handle_action 签名
+### 1.2 handle_action 签名（TypeScript，2026-12-31 订正）
 
-```python
-async def handle_action(
-    action: str,      # 操作类型，如 'init' / 'attack' / 'end_game'
-    params: Dict,     # 前端传入的参数
-    state: Dict,      # 当前游戏会话状态（session 级别）
-    context: Dict     # 执行上下文（session_id, user_id, plugin_id 等）
-) -> Dict:
+```typescript
+export async function handle_action(
+  action: string,                      // 'init' | 'start' | 'tick' | 'sys_*' | 'ai_*' | ...
+  params: Record<string, unknown>,     // 前端 / MCP 传入的参数
+  state: Record<string, unknown>,      // 当前插件状态（**由宿主保管并传入**，entry 本身无状态）
+  context: PluginGameContext,          // 执行上下文（见 §2）
+): Promise<{
+  code: number;                        // 0 = 成功
+  message: string;
+  state: Record<string, unknown>;      // 必须返回，下次调用会传入
+  response?: string;                   // 给前端的纯文本回复（旁白/日志）
+  actions?: string[];                  // 当前可选动作列表
+  data?: Record<string, unknown>;      // ★ 结构化数据（两段式受理回 opId / MCP read 类工具的 structuredContent）
+}>
 ```
 
-**返回值规范**：
-
-```python
-// 成功
-return { code: 0, message: "ok", state: newState, response: "...", actions: ["..."] }
-
-// 失败
-return { code: 1, message: "错误信息", state }
-```
-
-> ⚠️ **注意**：`code` 字段必须为 `0` 表示成功，其他值为失败。
+> ⚠️ 原文此处的 Python 签名（`async def handle_action(action: str, params: Dict, ...)`）**已过期**。
+> `entry.py` 已废弃，宿主只加载 `entry.js`（`entry.ts` 的 esbuild 产物）。
+>
+> ★ **entry 本身无状态**：每次调用拿传入 `state` 重建、只推进一次。权威状态由宿主内存态保管
+> （`PluginStateExecutor.executePluginActionWithState()` 是唯一写入口，DB 只是 ≤2s 滞后的快照）。
 
 ---
 
-## 二、context 参数详解
+## 二、context 参数详解（2026-12-31 订正）
 
-`handle_action` 的 `context` 参数包含完整的执行上下文：
+`handle_action` 的 `context`（`PluginGameContext`，由 `src/lib/plugins/PluginExecutionContext.ts` 组装）：
 
-```python
+```typescript
 {
-    'session_id': 'sess_abc123',     # 当前游戏会话 ID
-    'user_id': 1,                     # 当前用户 ID（数字）
-    'plugin_id': 'com.toonflow.xxx', # 插件唯一标识
-    'plugin_version': '1.0.0',       # 插件版本
-    'chapter_id': 'ch_001',          # 当前章节 ID
-    'world_id': 'world_001',         # 当前世界 ID
+  pluginId: string;                       // manifest.id（运行时一切 scope 按它）
+  pluginDir: string;                      // 安装副本绝对路径
+  manifest: any;                          // manifest 快照（带 TTL 缓存）
+  userId: number;
+  sessionId: string;
+  roles: any[];                           // 故事运行时角色（与 MiniGameController.setup 同源）
+  playerCard?: Record<string, any>;       // 玩家动态卡
+  worldId?: number;
+  worldName?: string;                     // ★ 故事名：地图/链定义等模板 key 要带它做隔离
+  worldBookDigest?: string;               // 常驻世界书摘要（60s TTL 缓存）
+  globalBackground?: string;              // 故事全局背景
+  dynamicGlobalBackground?: string;       // 故事动态背景（state.memorySummary）
+  tsApi: ToonflowTsApi;                   // 见 §2.1
 }
 ```
+
+> ⚠️ 原文此处的 Python dict（`session_id` / `user_id` / `plugin_id` / `chapter_id`）**已过期**：
+> 现在是驼峰命名的 TS 字段，没有 `chapter_id` / `plugin_version`。
 
 **示例**：
 
 ```typescript
-const userId = context['user_id'] ?? 1;
-const sessionId = context['session_id'] ?? '';
-const pluginId = context['pluginId'];
-const pluginDir = context['pluginDir'];
-const manifest = context['manifest'];
+const userId = context.userId;
+const sessionId = context.sessionId;
+const pluginId = context.pluginId;
+const pluginDir = context.pluginDir;
+const manifest = context.manifest;
+const worldName = context.worldName ?? "";
 ```
 
-### 2.1 `context.tsApi`（后端插件调宿主的标准能力）
+### 2.1 `context.tsApi`（后端插件调宿主的标准能力）★ 2026-12-31 订正
 
-`PluginExecutor.executePluginAction` 在调 `handle_action` 前会挂上
+`PluginExecutor` / `PluginExecutionContext` 在调 `handle_action` 前挂上
 `context.tsApi = buildToonflowTsApi({ userId, sessionId, pluginId })`
-（文件：`src/lib/plugins/toonflowTsApi.ts`）。
+（文件：`src/lib/plugins/toonflowTsApi.ts`；AI 走 `src/lib/plugins/PluginAiChannel.ts`）。
 
 ```typescript
 interface ToonflowTsApi {
   /** 插件会话数据（t_plugin_session_data，按 userId×sessionId×pluginId×dataKey 隔离） */
   pluginData: {
-    get(dataKey: string): Promise<any>;                  // 无数据 → null
+    get(dataKey: string): Promise<any>;              // 当前会话；无数据 → null
+    getTemplate(dataKey: string): Promise<any>;      // ★ sessionId="all" 命名空间；不存在 → null
     set(dataKey: string, value: unknown): Promise<void>;
     list(): Promise<string[]>;
     remove(dataKey: string): Promise<void>;
   };
-  /** 插件专属 agent（真实大模型，15s 超时） */
+  /** ★ 插件唯一 AI 能力（通用通道；agentName 仅日志，不参与路由） */
   agent: {
-    run(agentName: string, input: Record<string, unknown>)
+    run(agentName: string, input: PluginAiInput, aiConfigKey?: string)
       : Promise<{ ok: boolean; output?: Record<string, any>; error?: string }>;
   };
 }
@@ -94,27 +122,36 @@ interface ToonflowTsApi {
 
 ```typescript
 // 读/写插件数据
-const map = await context.tsApi.pluginData.get('map_data');
+const map = await context.tsApi.pluginData.get('map_data');                    // 当前会话
+const tpl = await context.tsApi.pluginData.getTemplate('map_visual:<故事名>');  // all 命名空间
 await context.tsApi.pluginData.set('shop_goods', goods);
 
-// 调插件专属 agent
-const r = await context.tsApi.agent.run('task-speaker-agent', {
-  npcId, npcName, npcCard, isNeutral, userText, lastResp,
-  mode: 'response' | 'options',
-  context: { storyDigest, playerLevel },
-});
-if (!r.ok) { /* 写 state.chatResult{ ok:false, error } 回推，不要伪造内容 */ }
+// 调通用 AI 通道（提示词必须插件自带）
+const r = await context.tsApi.agent.run('plugin-llm', {
+  channel: 'text',
+  systemPrompt: MY_SYSTEM_PROMPT,
+  userPrompt: buildUserPrompt(...),
+  parseJson: 'object',          // ★ 要 JSON 必须显式传，否则拿到 { text }
+  timeoutMs: 25000,
+}, 'storyOrchestratorModel');
+if (!r.ok) { /* 写 state.xxxResult{ ok:false, error } 回推，不要伪造内容 */ }
 ```
 
-| agentName | 用途 | 输出 |
-|-----------|------|------|
-| `field-survival-map-gener` | 生成/维护地图 JSON | `{ output: 地图 }`（有 fallback） |
-| `field-survival-shop-gener` | 生成商城物资 | `{ output: { goods: [...] } }` |
-| `task-speaker-agent` | 角色发言器（NPC/队友/旁白台词与选项） | `{ output: { text } }` |
+**要点**
 
-- `pluginData` 的 **`sessionId = "all"`** 表示跨会话共享（地图包、物资表这类与会话无关的资源）；
-- 注册新 agent、完整对话链路见 [插件对话链路设计.md](./插件对话链路设计.md) 与
-  [插件Agent设计指南.md](./插件Agent设计指南.md) §10。
+- `pluginData.get` **只读当前会话**的行；CLI 播种的模板在 `sessionId="all"` → 必须 `get` + `getTemplate` 双通道
+  （顺序：故事隔离 key → 老全局 key；会话 → `all`）。
+- **宿主已删除 `PluginAgentRunner`（2026-12-04）**，原文那张「已注册 agent」表
+  （`field-survival-map-gener` / `-shop-gener` / `task-speaker-agent`）**不再存在**；
+  这些名字只在插件自己的 `src/agents/pluginAgentClient.ts` 里作业务分支标签。
+- `input.systemPrompt` 必须插件自带；`promptCode` 只能引用宿主自己持有的通用提示词；两者都空 → `ok:false`。
+- image 通道：`{ channel:'image', prompt, imageBase64?|refImages?（≤3）, style, size, aspectRatio, matting }`；
+  宿主优先取 `storyImageModel`，大图自动压 JPEG（q90 / 最长边 1600）。
+- 完整输入输出契约、插件侧范式与踩坑见 [插件API参考.md](./插件API参考.md) §8 与插件仓
+  [`插件AI通道与插件侧Agent.md`](../../../../../toonflow-game-plugins/md/curr_design/plugins_docs/插件补充/插件AI通道与插件侧Agent.md)。
+
+> ~~（原文此处有「调插件专属 agent」示例 + 「已注册 agent」表 + 「注册新 agent」指引）~~
+> **2026-12-04 起全部作废**：宿主不再注册/路由任何插件 agent，也不再持有插件提示词。
 
 ---
 
@@ -155,22 +192,27 @@ if (action === 'init') {
 
 ## 五、插件开发规范
 
-### 5.1 标准目录结构
+### 5.1 标准目录结构（2026-12-31 订正）
 
 ```
-my-plugin-1.0.0.tpg (zip 压缩包)
-├── manifest.json       # 插件元数据（必须）
-├── entry.js            # 前端入口（minigame 必须）
-├── entry.ts            # 后端入口（插件小游戏必须）
-└── ui/
-    └── game.html       # 小游戏 HTML（iframe 入口）
+my-plugin/                            # 打包为 .tbg / .tpg（zip）
+├── manifest.json       # 必须：id/name/version/main/entry + contributes.minigame（type/entry/protocol）
+├── entry.ts            # 必须：后端唯一源码（handle_action）
+├── entry.js            # 必须：esbuild --bundle 产物（不入 git、严禁手改）
+├── src/agents/         # 插件侧 AI 业务（提示词 / agent 客户端 / 编排器）
+├── ui/game.html        # iframe 入口（vue/ 的 vite 单文件产物）
+├── vue/                # 前端源码（部分纯逻辑可被 entry.ts import，需 --bundle）
+├── test-host/          # 可选：最简拟真 host + *.test.mjs
+└── locales/zh-CN.json
 ```
 
-### 5.2 entry.py 编写模板
+> ⚠️ 原文写的 `entry.js`（前端入口）已不是当前形态：前端入口是 `ui/game.html`，`entry.js` 只服务后端。
 
-```python
-# entry.ts - 插件后端入口
-// TypeScript 版本，编译为 entry.js 后由 PluginExecutor 加载
+### 5.2 entry.ts 编写模板
+
+```typescript
+// entry.ts —— 插件后端入口（esbuild --bundle 编译为 entry.js 后由 PluginExecutor 加载）
+// ⚠️ 原文标题与注释里的「entry.py」是历史残留：entry.py 已废弃。
 
 interface PluginGameContext {
   pluginId: string;
@@ -219,7 +261,7 @@ export async function handle_action(
 
 ## 六、完整插件示例：野外生存
 
-### 6.1 entry.py 核心结构
+### 6.1 entry.ts 核心结构
 
 > 完整代码见 `toonflow-game-plugins/plugins/toonflow-field-survival/entry.ts`
 
@@ -311,25 +353,29 @@ function buildEnemies(wave: number): Enemy[] {
 
 ## 七、前后端交互协议
 
-### 7.1 前端 → 后端
+### 7.1 前端 → 后端（2026-12-31 订正）
 
-前端 minigame 通过 `fetch` 调用后端 API：
+iframe **不能**直接 `fetch` 后端（不同源、无 JWT）。真实链路是 `postMessage` 由宿主代发：
 
-```javascript
-// 前端发起请求（通过后端 MiniGameController 路由）
-const response = await fetch('/api/miniGame/action', {
-  method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({
-    pluginId: 'com.toonflow.minigame-field-survival',
-    action: 'init',
-    params: {},
-    sessionId: currentSessionId
-  })
-})
-const result = await response.json()
-// result = { code: 0, state: { hp: 100, ... }, response: '野外生存开始！', actions: ['寻找食物', ...] }
+```typescript
+// 插件前端（iframe 内）
+window.parent?.postMessage({ type: "tf_plugin_tick", action, params }, "*");    // 每帧 / 一次性动作
+window.parent?.postMessage({ type: "tf_plugin_action", action, params }, "*"); // 玩家一次性动作
 ```
+
+```
+iframe → postMessage → 宿主网页端（ScenePlay.vue，持有 JWT）
+   ├─ HTTP：POST /plugin/tick   { sessionId, pluginId, action, params }
+   └─ WS ：/plugin/realtime     （服务端权威 tick + 动作 ack + state 推送，主通道）
+        ↓
+   共享执行层 executePluginActionWithState() → entry.handle_action()
+        ↓
+   state 推回 → postMessage tf_plugin_state / tf_plugin_data → iframe
+```
+
+> ⚠️ 原文的 `fetch('/api/miniGame/action', { pluginId, action, params, sessionId })` **不存在**。
+> 动作分流：`immediateActions` 直发，其余进保序队列（上限 32，满则并发发出）；帧 tick 在途时 latest-wins。
+> 队列指标见 `window.__pluginActionMetrics`（`waitMs` / `execMs` / `depth`）。
 
 ### 7.2 后端返回格式
 
@@ -380,6 +426,16 @@ Toonflow 插件后端运行在 Node.js ESM 环境中，**允许使用以下标�
 - `child_process`（命令执行）
 - `eval` / `new Function`（动态代码执行）
 
+> ⚠️ **2026-12-31 订正：以上「禁止」是约定，不是强制。**
+> 宿主**没有**使用 `node:vm` 沙箱——`entry.js` 是在**宿主进程内**以 Node ESM 直接 `import` 执行的，
+> 技术上可用 Node 全部能力（含 `fs` / `child_process`）。
+> 所以安全边界靠**插件来源可信 + 安装审核**，不要把这条列表当安全保证；
+> 插件也不应真的去碰宿主文件/网络/子进程（会与宿主互相干扰）。
+>
+> 另一个与「自包含」相关的硬约束：宿主 `PluginExecutor.isSelfContainedEntry()` 会检查 `entry.js`
+> 是否含 `import` / `import()` / `import.meta`——**只有自包含单文件才能走「影子模块」热加载**
+> （绕过 Node ESM 同 URL 只求值一次的缓存）。这正是 `--bundle` 必须的第二个原因。
+
 ---
 
 ## 九、调试与测试
@@ -400,13 +456,16 @@ if (typeof process !== 'undefined' && process.argv[1]?.includes('entry.ts')) {
 }
 ```
 
-编译并运行：
+编译并运行（2026-12-31 订正：**是 esbuild，不是 tsc**）：
 
 ```bash
-cd plugins/toonflow-field-survival
-tsc -p tsconfig.json
+cd plugins/<plugin>
+npx esbuild entry.ts --bundle --format=esm --platform=node --target=node18 --outfile=entry.js
 node entry.js
 ```
+
+> `--bundle` 必须（把 `src/agents/*` 与 `vue/src/*` 的相对 import 内联成单文件）。
+> 更推荐插件自带 `test-host/`（最简拟真 host，convoy 用 5000 端口）+ `*.test.mjs` 做回归。
 
 ### 9.2 通过后端 PluginExecutor 调试
 
@@ -441,11 +500,26 @@ state 存储在 session 状态中，建议单个插件的 state 总大小不超�
 
 ### Q: entry.ts 和 entry.js 是什么关系？
 
-`entry.ts` 是插件源码（TypeScript），通过 `tsc -p tsconfig.json` 编译为 `entry.js`（ESM）。后端 `PluginExecutor` 加载 `entry.js`。
+`entry.ts` 是插件唯一源码；`entry.js` 是它的 **esbuild 产物**
+（宿主统一参数 `--outfile=entry.js --bundle=true --format=esm --target=es2020`），后端 `PluginExecutor` 加载 `entry.js`。
+**`entry.js` 不入 git、严禁手改**；改了 `entry.ts` 由三个一致性入口（CLI 装 / 网页装 / vue 启动）自动重建 + 清 `entryModuleCache`。
+~~`tsc -p tsconfig.json`~~ 是过期说法。
+⚠️ 漏 `--bundle` → 残留相对 import → `ERR_MODULE_NOT_FOUND` → 「entry 模块加载失败」→ 开局永远超时。
 
 ### Q: entry.py 还能用吗？
 
 已废弃。`PluginExecutor` 只加载 `entry.js`，不再调用 `entry.py`。旧插件如需迁移，请将 `entry.py` 改写为 `entry.ts`。
+
+### Q: 新增一个 action 后为什么「点了没反应」或「整个游戏卡住」？
+
+没在 `manifest.contributes.minigame.protocol` 里声明：
+- 该慢的（调模型/生图）没进 `slowActions` → 走 fast 锁占住帧 tick → 画面冻结；
+- 该即时的没进 `immediateActions` → 被前端保序队列压在慢请求后面。
+声明了 `slowActions` 后，`sys_` 前缀**不再自动**算慢动作。
+
+### Q: 为什么插件调模型返回 `ok:true` 但字段全是空的？
+
+没传 `parseJson`。text 通道缺省**原文直通**（`output={text}`）；要 JSON 必须显式传 `parseJson:"object"` / `"any"`。
 
 ---
 
