@@ -90,7 +90,11 @@ import {
 import { evaluateRuntimeOutcome } from "@/modules/game-runtime/services/ChapterRuntimeService";
 import { evaluateEventProgressByAi } from "@/modules/game-runtime/services/EventProgressRuntimeService";
 import {
+  ensureFreeTaskMiniGameState,
+  isActiveFreeTaskDoing,
   maybeActivateFreeChapterTaskEvent,
+  mergeProcessItemPhases,
+  normalizeTaskProcess,
 } from "@/modules/game-runtime/services/FreeChapterTaskService";
 import { persistSnapshotIfNeeded } from "@/modules/game-runtime/services/SnapshotService";
 import {
@@ -101,7 +105,7 @@ import {
 } from "@/modules/game-runtime/types/runtime";
 import { DebugLogUtil } from "@/utils/debugLogUtil";
 import {miniGameStateManager, MiniGameOrchestrationResult} from "@/modules/game-runtime/engines/MiniGameStateManager";
-import {GLOBAL_WORLD_BOOK_TOKEN_BUDGET} from "@/constants/gobal.const";
+import {GLOBAL_WORLD_BOOK_TOKEN_BUDGET, TASK_CHAIN_WORLD_BOOK_TOKEN_BUDGET} from "@/constants/gobal.const";
 
 // ==================== 游玩模式回溯功能内存缓存 ====================
 //
@@ -1467,8 +1471,13 @@ async function tryBuildTaskModePlan(input: {
   const primaryTaskId = String(card.activeTaskId || "").trim();
   const miniGameTaskActive = String(miniGameSession.game_type || "").trim() === "task"
     && String(miniGameSession.status || "").trim() === "active";
-  const varsTaskActive = Boolean(vars.activeFreeTask && typeof vars.activeFreeTask === "object");
-  const taskModeActive = primaryTaskId || miniGameTaskActive || varsTaskActive;
+  // ★ 只有 status==="doing" 才算任务进行中。
+  //   历史会话里任务放弃/完成后 vars.activeFreeTask 会残留（旧代码只改 status 不删除），
+  //   旧判据「对象存在即任务态」会让任务链在任务结束后永久空转。
+  const varsTaskActive = isActiveFreeTaskDoing(input.state);
+  // ★ 只有同时能从 state 读出有效任务标题，才认为是任务模式（避免残留字段把普通剧情拖进任务链）
+  const taskState = readActiveTaskStateFromState(input.state);
+  const taskModeActive = Boolean(taskState) && Boolean(primaryTaskId || miniGameTaskActive || varsTaskActive);
   console.log("[task-mode-plan] tryBuildTaskModePlan 入口", {
     sessionId: input.sessionId,
     activeTaskId: primaryTaskId || null,
@@ -1484,10 +1493,25 @@ async function tryBuildTaskModePlan(input: {
     return null;
   }
 
-  const taskState = readActiveTaskStateFromState(input.state);
   if (!taskState) {
     console.log("[task-mode-plan] task 状态缺失，返回 null");
     return null;
+  }
+
+  /**
+   * ★ 任务面板自愈：后端在任务模式、但 miniGame.session 不是 task 时立刻重建面板。
+   *   任务面板与插件小游戏共用 state.miniGame.session 单槽位，插件开局会把 session 顶掉、
+   *   插件退出会把 session 清空，而 vars.activeFreeTask 仍在 —— 这正是
+   *   「后端在任务模式、前端看不到任务面板」的分裂状态。进入任务链时先自愈，保证前后端口径一致。
+   */
+  if (!miniGameTaskActive) {
+    const healed = ensureFreeTaskMiniGameState(input.state);
+    if (healed) {
+      console.log("[task-mode-plan] 检测到任务面板缺失，已按 vars.activeFreeTask 重建", {
+        sessionId: input.sessionId,
+        taskTitle: taskState.title,
+      });
+    }
   }
 
   // 取最新的玩家消息（latestRecentMessage 可能是旁白），找到最近的 player 消息
@@ -1528,8 +1552,13 @@ async function tryBuildTaskModePlan(input: {
   // 为什么提前：早期"用户主动放弃"分支也会调 evaluateTaskCompletion，
   // 之前那里只传了 userId 后就没传上下文，AI 缺少世界观和 NPC 提示，输出质量很差。
   const memoryDigest = readStableMemoryEventDigest(input.state);
-  const npcList = collectTaskNpcList(input.world, input.state);
-  const npcCards = npcList.map(n => `- ${n.name}（${n.roleType || "npc"}）：${n.card || "无描述"}`).join("\n") || "（无可用NPC）";
+  // ★ 角色列表按"本轮是否出场/是否与任务相关"裁剪，避免 12 张 800 字角色卡 × 3~4 次调用重复膨胀
+  const npcList = collectTaskNpcList(input.world, input.state, {
+    playerMessage,
+    dialogue,
+    taskText: [taskState.title, taskState.objective, ...(taskState.process || [])].join("\n"),
+  });
+  const npcCards = npcList.map(n => `- ${n.name}（${n.roleType || "npc"}）：${n.card || "无描述"}`).join("\n") || "（无可用角色）";
   // 故事初始全局背景：优先 settings.globalBackground（前端"全局背景"长描述），回退到  background
   // settings 可能是字符串（直接从数据库来的旧数据）或已解析的对象
   const worldRecord = (input.world || {}) as Record<string, any>;
@@ -1561,7 +1590,7 @@ async function tryBuildTaskModePlan(input: {
           playerMessage,
           ...dialogue.map((d) => String(d.content || "")),
         ].join("\n");
-        worldKnowledgeText = buildWorldKnowledgeText(wbEntries, scanText, GLOBAL_WORLD_BOOK_TOKEN_BUDGET, "task_director");
+        worldKnowledgeText = buildWorldKnowledgeText(wbEntries, scanText, TASK_CHAIN_WORLD_BOOK_TOKEN_BUDGET, "task_director");
       }
     }
   } catch (err) {
@@ -1666,11 +1695,22 @@ async function tryBuildTaskModePlan(input: {
   const miniGame = (input.state.miniGame || {}) as Record<string, any>;
 
   if (progressResult.processItem) {
-    // AI 直接返回了完整推进过程文字，直接用
+    /**
+     * ★ AI 直接返回了完整推进过程文字，这里必须按「阶段数组」落库，不能把整段字符串写进 process。
+     *   旧实现 `activeTask.process = progressResult.processItem`（字符串）会导致：
+     *   1) 后续 Array.isArray(process) 判定失败 → 任务链每轮都认为推进过程为空、重新编阶段；
+     *   2) 前端 public_state.process_steps 不是数组 → 任务面板「推进过程」渲染不出分阶段状态；
+     *   3) 判定/完成/编排三次请求里的「推进过程阶段」区块全空，模型只能靠脑补。
+     *   现在统一拆成数组并重新计算 [i]/[s]/[] 标记。
+     */
     const vars = (input.state.vars || {}) as Record<string, any>;
     const activeTask = vars.activeFreeTask as Record<string, any> | null;
+    const processItemPhases = normalizeTaskProcess(progressResult.processItem);
     if (activeTask) {
-      activeTask.process = progressResult.processItem;
+      // 保留原有阶段完成状态：AI 给的是"当前完整推进过程"，按文本位置尽量与旧阶段对齐
+      activeTask.process = processItemPhases.length
+        ? mergeProcessItemPhases(progressResult.processItem, normalizeTaskProcess(activeTask.process))
+        : normalizeTaskProcess(activeTask.process);
       vars.activeFreeTask = activeTask;
       input.state.vars = vars;
     }
@@ -1679,12 +1719,15 @@ async function tryBuildTaskModePlan(input: {
     const stateItems = Array.isArray(ui.state_items) ? ui.state_items as Record<string, string>[] : [];
     const processItemEntry = stateItems.find(item => item.key === "推进过程");
     if (processItemEntry) {
-      processItemEntry.value = progressResult.processItem;
+      processItemEntry.value = processItemPhases.join("；");
     }
     const session = (miniGame.session || {}) as Record<string, any>;
     const publicState = (session.public_state || {}) as Record<string, any>;
-    publicState.process_steps = progressResult.processItem;
-    console.log("[task-mode-plan] processItem 直接更新:", progressResult.processItem);
+    // public_state.process_steps 必须是数组，前端按数组渲染「任务目标/推进过程/成功条件/失败条件」
+    publicState.process_steps = processItemPhases;
+    miniGame.session = session;
+    miniGame.ui = ui;
+    console.log("[task-mode-plan] processItem 直接更新:", JSON.stringify(processItemPhases));
   } else if (progressResult.processUpdate?.action && progressResult.processUpdate.action !== "none") {
     // 旧逻辑：通过 processUpdate 指令更新
     const vars = (input.state.vars || {}) as Record<string, any>;
@@ -1832,6 +1875,25 @@ async function tryBuildTaskModePlan(input: {
   console.log("[task-mode-plan] Director:", directorResult.speaker, "/", directorResult.taskType, "| motive:", directorResult.motive, "| direction:", directorResult.direction, "| speakerRole:", directorResult.speakerRole);
 
   // Director 决定 speaker，但 speaker 实际台词由 /streamlines 调 TaskSpeaker 生成
+  /**
+   * ★ 编排师把发言权交回玩家（speakerRole="player"）：
+   *   此时不应该生成任何 NPC 台词，直接返回"等待玩家输入"的计划，
+   *   否则会拿用户的名字当成 NPC 生成一句台词，台词归属全乱。
+   */
+  if (directorResult.speakerRole === "player") {
+    const waitingPlan = buildWaitingForUserSessionPlan(input.state);
+    (waitingPlan as any).taskMeta = {
+      progressLevel: progressResult.level,
+      taskType: directorResult.taskType,
+      direction: directorResult.direction,
+      expectedResult: directorResult.expectedResult,
+    };
+    console.log("[task-mode-plan] Director 交还发言权给用户", {
+      speaker: directorResult.speaker,
+      direction: directorResult.direction,
+    });
+    return waitingPlan;
+  }
   return buildTaskNarrativePlan({
     state: input.state,
     role: directorResult.speaker,
@@ -1909,30 +1971,59 @@ async function finalizeTaskMiniGame(params: {
 }
 
 /**
- * 从 world.settings.roles 收集 NPC 列表（task agents 使用）
+ * 从 world.settings.roles + state.npcs 收集「本轮任务链真正可能出场」的角色列表。
+ *
+ * 为什么要裁剪（而不是全量塞）：
+ * - 上一次线上问题里，12 张角色卡 × 每张 800 字 ≈ 9.2k 字符，被推进判定 / 完成评估 / 任务编排
+ *   三次请求各带一遍，单轮上下文直接冲到 4 万+ 字符；
+ * - 但任务判定只关心"在场/被点名/与本任务相关"的角色，不在场的角色卡（如场景里根本没出现的刀疤/主教）
+ *   对判定没有任何帮助，只是纯冗余。
+ * 因此：用户本人固定排第一（roleType=player，任务模式必须能看到"用户"），
+ * 其余角色按"本轮是否被提到 / 是否与任务目标相关"打分取前 6 张，卡片压成紧凑单行。
  */
-function collectTaskNpcList(world: any, state?: Record<string, any>): Array<{ id: string; name: string; roleType?: string; card?: string }> {
+function collectTaskNpcList(
+  world: any,
+  state?: Record<string, any>,
+  context?: { playerMessage?: string; dialogue?: Array<{ content?: string }>; taskText?: string },
+): Array<{ id: string; name: string; roleType?: string; card?: string }> {
   const settings = (world?.settings || {}) as Record<string, any>;
   const roles = Array.isArray(settings.roles) ? settings.roles : [];
   const stateNpcs = (state?.npcs || {}) as Record<string, any>;
+  const playerRecord = (state?.player || {}) as Record<string, any>;
   const npcs: Array<{ id: string; name: string; roleType?: string; card?: string }> = [];
 
-  // 1. 先从 world.settings.roles 收集（5种类型全部保留：npc/system/general/narrator/player）
+  // 0. 用户本人：任务模式下编排需要知道玩家当前状态与能力（旧实现永远跳过 player）
+  const playerName = String(playerRecord?.name || "").trim() || "用户";
+  npcs.push({
+    id: String(playerRecord?.id || "player").trim(),
+    name: playerName,
+    roleType: "player",
+    card: buildCompactTaskRoleCard({
+      card: asRecordValue(playerRecord?.parameterCardJson),
+      fallback: String(playerRecord?.description || ""),
+    }),
+  });
+
+  // 1. 先从 world.settings.roles 收集（narrator 仍然跳过：旁白不是可选角色，由任务系统统一出）
   for (const role of roles) {
     if (!role || typeof role !== "object") continue;
     const r = role as Record<string, any>;
-    // player 和 narrator 是前端限定的特殊角色，narrator 跳过，player 跳过（TaskDirector 由玩家扮演）
     const rt = String(r.roleType || "npc").trim().toLowerCase();
     if (rt === "player" || rt === "narrator") continue;
     const name = String(r.name || "").trim();
     if (!name) continue;
     const id = String(r.id || `npc_${name}`).trim();
     // 优先用 state.npcs 里运行时更新过的最新参数卡
-    const stateCard = stateNpcs[id]?.parameterCardJson;
-    const card = stateCard
-      ? JSON.stringify(stateCard).slice(0, 800)
-      : String(r.description || JSON.stringify(r.parameterCardJson || {})).slice(0, 800);
-    npcs.push({ id, name, roleType: rt, card });
+    const stateCard = asRecordValue(stateNpcs[id]?.parameterCardJson);
+    npcs.push({
+      id,
+      name,
+      roleType: rt,
+      card: buildCompactTaskRoleCard({
+        card: stateCard,
+        fallback: String(r.description || ""),
+      }),
+    });
   }
 
   // 2. 兜底：state.npcs 里有但 world.settings.roles 里没有的（线上历史数据）
@@ -1941,20 +2032,83 @@ function collectTaskNpcList(world: any, state?: Record<string, any>): Array<{ id
     const npc = npcVal as Record<string, any>;
     const name = String(npc?.name || npc?.role_name || "").trim();
     if (!name) continue;
-    const card = npc?.parameterCardJson
-      ? JSON.stringify(npc.parameterCardJson).slice(0, 800)
-      : String(npc?.description || "").slice(0, 800);
-    npcs.push({ id, name, roleType: "npc", card });
+    npcs.push({
+      id,
+      name,
+      roleType: "npc",
+      card: buildCompactTaskRoleCard({
+        card: asRecordValue(npc?.parameterCardJson),
+        fallback: String(npc?.description || ""),
+      }),
+    });
   }
+
+  // 3. 按"本轮相关性"排序裁剪：被本轮输入/最近对话提到 > 与任务目标/推进过程相关 > 其他
+  const haystack = [
+    String(context?.playerMessage || ""),
+    ...(context?.dialogue || []).slice(-8).map((item) => String(item?.content || "")),
+  ].join("\n");
+  const taskText = String(context?.taskText || "");
+  const scored = npcs.map((npc, index) => {
+    let score = 0;
+    if (npc.roleType === "player") score += 100; // 用户永远保留
+    if (haystack && npc.name && haystack.includes(npc.name)) score += 10;
+    if (taskText && npc.name && taskText.includes(npc.name)) score += 5;
+    return { npc, score, index };
+  });
+  scored.sort((a, b) => (b.score - a.score) || (a.index - b.index));
+  const kept = scored.filter(item => item.score > 0).slice(0, TASK_NPC_CARD_MAX_COUNT);
+  // 一个都没匹配上时（例如玩家刚开局说了句"开始吧"），至少保留用户 + 前几个角色，避免列表全空
+  if (kept.length <= 1) {
+    kept.splice(0, kept.length, ...scored.slice(0, TASK_NPC_CARD_MAX_COUNT));
+  }
+  const finalList = kept.sort((a, b) => a.index - b.index).map(item => item.npc);
 
   console.log("[task-mode-plan] collectTaskNpcList", JSON.stringify({
     fromWorldRoles: roles.length,
     fromStateNpcs: Object.keys(stateNpcs).length,
-    finalCount: npcs.length,
-    names: npcs.map(n => n.name),
+    beforeTrim: npcs.length,
+    afterTrim: finalList.length,
+    names: finalList.map(n => n.name),
+    cardChars: finalList.reduce((sum, n) => sum + String(n.card || "").length, 0),
   }));
 
-  return npcs;
+  return finalList;
+}
+
+/** 任务链角色卡最多带几张（用户 + 至多 5 个 NPC），避免角色卡区块再次膨胀到 9k 字符 */
+const TASK_NPC_CARD_MAX_COUNT = 6;
+
+/**
+ * 把角色参数卡压成一行紧凑描述（≤200 字）。
+ *
+ * 用途：任务链只关心姓名/性别/等级/性格/当前行为/关键身份，完整 JSON（含 raw_setting）纯属冗余。
+ */
+function buildCompactTaskRoleCard(input: { card: Record<string, any>; fallback?: string }): string {
+  const card = input.card || {};
+  const parts = [
+    String(card.name || "").trim(),
+    String(card.gender || "").trim() ? `性别:${String(card.gender).trim()}` : "",
+    String(card.level ?? "").trim() ? `等级:${String(card.level).trim()}` : "",
+    String(card.personality || "").trim() ? `性格:${String(card.personality).trim().slice(0, 40)}` : "",
+    String(card.role_key_information || "").trim()
+      ? `身份:${String(card.role_key_information).trim().slice(0, 60)}`
+      : "",
+    String(card.current_action || card.currentAction || "").trim()
+      ? `当前行为:${String(card.current_action || card.currentAction).trim().slice(0, 50)}`
+      : "",
+  ].filter(Boolean);
+  const compact = parts.join(" | ");
+  if (compact) return compact.slice(0, 200);
+  return String(input.fallback || "").replace(/\s+/gu, " ").slice(0, 120);
+}
+
+/** 安全地把未知值转成普通对象（非对象返回空对象），供角色卡紧凑化使用 */
+function asRecordValue(input: unknown): Record<string, any> {
+  if (input && typeof input === "object" && !Array.isArray(input)) {
+    return input as Record<string, any>;
+  }
+  return {};
 }
 
 /**

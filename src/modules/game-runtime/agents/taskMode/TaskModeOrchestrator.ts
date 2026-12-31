@@ -95,10 +95,14 @@ export async function orchestrateTaskMode(ctx: TaskModeContext): Promise<TaskMod
   }
 
   // 3. 剧情编排（AI）
+  // ★ 这条是早期任务编排链路（不走 SessionService 的 4-Agent 主干），
+  //   它没有"交还发言权给玩家"的分支，所以这里把 roleType=player 的角色过滤掉，
+  //   避免编排师选中「用户」后 speakerRole=player 与返回类型不匹配、以及拿玩家名字生成 NPC 台词。
+  const directorNpcList = (ctx.npcList || []).filter(n => String(n.roleType || "").toLowerCase() !== "player");
   const directorResult = await directTaskNarrative(
     progressResult.level,
     ctx.task || { objective: "进行任务" },
-    ctx.npcList || [],
+    directorNpcList,
     ctx.recentDialogue || [],
     ctx.playerMessage,
     ctx.userId,
@@ -129,7 +133,7 @@ export async function orchestrateTaskMode(ctx: TaskModeContext): Promise<TaskMod
     intercepted: true,
     shouldComplete: false,
     speaker: speakerResult.speaker,
-    speakerRole: speakerResult.speakerRole,
+    speakerRole: speakerResult.speakerRole as "npc" | "narrator" | "system",
     narration: speakerResult.content,
     meta: {
       progressLevel: progressResult.level,

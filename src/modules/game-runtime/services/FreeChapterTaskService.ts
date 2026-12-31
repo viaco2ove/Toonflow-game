@@ -15,7 +15,7 @@ import {
 } from "@/lib/gameEngine";
 import { DebugLogUtil } from "@/utils/debugLogUtil";
 import u from "@/utils";
-import {GLOBAL_WORLD_BOOK_TOKEN_BUDGET} from "@/constants/gobal.const";
+import { TASK_CHAIN_WORLD_BOOK_TOKEN_BUDGET } from "@/constants/gobal.const";
 
 // 复用 TaskProgressAgent 的纯函数（避免循环依赖）
 function parsePhaseStep(text: string): { text: string; status: "idle" | "active" | "complete" | "failed" } {
@@ -435,20 +435,101 @@ function updateTaskListEntryStatus(
 }
 
 /**
- * 将当前任务写入任务面板运行态，复用小游戏面板展示任务信息。
+ * 判断「任务是否真的在进行中」。
  *
  * 用途：
- * - 用户接任务后直接复用现有 miniGame 面板，不再额外造一套“任务面板”；
- * - 但任务本身不拦截普通输入，只用面板展示当前任务状态，并通过 #退出 放弃任务。
+ * - 任务结束/放弃后 vars.activeFreeTask 仍可能残留（历史数据），
+ *   只看对象是否存在会把已结束的任务继续当任务模式，导致任务链无限自转；
+ * - 这里统一以 status === "doing" 作为唯一判据，供各处任务模式判定复用。
  */
-function setFreeTaskMiniGameState(input: {
+export function isActiveFreeTaskDoing(state: JsonRecord): boolean {
+  const activeTask = readActiveFreeTaskState(state);
+  return scalarText(activeTask.title).length > 0 && scalarText(activeTask.status) === "doing";
+}
+
+/**
+ * 把「推进过程」统一成数组。
+ *
+ * 用途：
+ * - 历史数据里 process 曾被 AI 的 processItem 覆盖成一段字符串，
+ *   导致 Array.isArray 判定失败 → 任务链每轮都认为「推进过程为空」并重新编阶段；
+ * - 读侧统一做一次归一（字符串按「；」拆分），保证老会话也能自愈；
+ * - ★ 必须保留每段开头的 [i]/[s]/[f]/[] 标记，任务判定与面板都靠它表示"哪一步在进行中"。
+ */
+export function normalizeTaskProcess(input: unknown): string[] {
+  if (Array.isArray(input)) {
+    return input.map((item) => scalarText(item)).filter(Boolean);
+  }
+  const text = scalarText(input);
+  if (!text) return [];
+  return text
+    .split(/[；;\n]+/u)
+    .map((item) => scalarText(item))
+    .filter(Boolean);
+}
+
+/**
+ * 把 AI 返回的「完整推进过程文字」合并成带状态的阶段数组。
+ *
+ * 用途：
+ * - TaskProgressAgent 有时直接返回 processItem（一整段"阶段1；阶段2；阶段3"），
+ *   旧代码把它原样写回 process（字符串），导致后续一切按数组处理的逻辑全部失效；
+ * - 这里统一：先拆分，再尽量继承旧阶段 [s]/[f] 状态，未继承的第一个阶段标记为 [i]。
+ */
+export function mergeProcessItemPhases(aiText: string, oldProcess: string[]): string[] {
+  const aiPhases = normalizeTaskProcess(aiText);
+  if (!aiPhases.length) return normalizeTaskProcess(oldProcess);
+  // AI 文本自带 [i]/[s]/[f]/[] 标记时，直接按其标记渲染（[] 表示未开始，同样是有效标记）
+  const withMarker = aiPhases.filter((item) => /^\[[isaf]?\]/u.test(item));
+  if (withMarker.length === aiPhases.length) {
+    return aiPhases.map((item) => {
+      const parsed = parsePhaseStep(item);
+      return renderPhaseStep(parsed.text, parsed.status);
+    });
+  }
+  const oldParsed = normalizeTaskProcess(oldProcess).map((item) => parsePhaseStep(item));
+  const usedOldIndex = new Set<number>();
+  const statuses: Array<"idle" | "active" | "complete" | "failed"> = aiPhases.map((phaseText) => {
+    // 用「互相包含」做粗匹配来继承旧状态（阶段文案通常只微调措辞）
+    const matchedIndex = oldParsed.findIndex((old, idx) => {
+      if (usedOldIndex.has(idx)) return false;
+      const a = phaseText.replace(/^\[[isaf]*\]\s*/u, "");
+      const b = old.text;
+      return a === b || a.includes(b) || b.includes(a);
+    });
+    if (matchedIndex >= 0) {
+      usedOldIndex.add(matchedIndex);
+      return oldParsed[matchedIndex].status;
+    }
+    return "idle";
+  });
+  // 没有任何进行中/完成阶段时，把第一个阶段设为进行中，保证面板与判定都有明确落点
+  if (!statuses.some((status) => status === "active" || status === "complete" || status === "failed")) {
+    statuses[0] = "active";
+  }
+  return aiPhases.map((phaseText, idx) => renderPhaseStep(phaseText, statuses[idx]));
+}
+
+/**
+ * 把任务信息写入复用的小游戏面板运行态（root.session / root.ui）。
+ *
+ * 用途：
+ * - 首次接取任务（setFreeTaskMiniGameState）与「面板被顶掉后的自愈重建」
+ *   （ensureFreeTaskMiniGameState）共用同一套写入逻辑；
+ * - 保证两处字段完全一致，避免再出现「后端在任务模式、前端看不到任务面板」。
+ */
+function applyTaskPanelState(input: {
   state: JsonRecord;
-  blueprint: FreeChapterTaskBlueprint;
-  option: FreeChapterTaskOption;
+  title: string;
+  category: string;
+  description: string;
+  objective: string;
+  process: string[];
+  successConditions: string[];
+  failureConditions: string[];
   eventIndex: number;
+  narration: string;
 }): void {
-  // ★ 对 blueprint.process 做初始化：第一个阶段标记为 [i]
-  const initializedProcess = initTaskProcessWithActive(input.blueprint.process);
   const root = asRecord(input.state.miniGame);
   root.rulebook = {
     gameType: FREE_TASK_MINI_GAME_TYPE,
@@ -464,35 +545,126 @@ function setFreeTaskMiniGameState(input: {
     can_suspend: false,
     can_quit: true,
     public_state: {
-      task_title: input.blueprint.taskTitle,
-      task_category: scalarText(input.option.category) || "自由任务",
-      task_description: scalarText(input.option.description),
-      current_objective: input.blueprint.objective,
-      process_steps: initializedProcess,
-      success_conditions: input.blueprint.successConditions,
-      failure_conditions: input.blueprint.failureConditions,
+      task_title: input.title,
+      task_category: input.category || "自由任务",
+      task_description: input.description,
+      current_objective: input.objective,
+      process_steps: input.process,
+      success_conditions: input.successConditions,
+      failure_conditions: input.failureConditions,
       current_status: "进行中",
     },
     writeback_whitelist: [],
   };
   root.writeback = {};
-  root.memorySummary = `正在执行任务：${input.blueprint.taskTitle}`;
+  root.memorySummary = `正在执行任务：${input.title}`;
   root.ui = {
-    narration: scalarText(input.blueprint.eventSummary),
+    narration: input.narration,
     phase_label: "任务进行中",
     rule_summary: "当前处于任务执行状态。直接输入你的行动推进任务；输入 #退出 视为放弃当前任务并退出任务面板。",
     accepts_text_input: true,
     input_hint: "当前正在执行任务。直接输入你的行动推进任务；输入 #退出 可放弃当前任务。",
     state_items: [
-      { key: "任务标题", value: input.blueprint.taskTitle },
-      { key: "任务分类", value: scalarText(input.option.category) || "自由任务" },
-      { key: "当前目标", value: input.blueprint.objective },
-      { key: "推进过程", value: initializedProcess.join("；") },
-      { key: "成功条件", value: input.blueprint.successConditions.join("；") },
-      { key: "失败条件", value: input.blueprint.failureConditions.join("；") },
+      { key: "任务标题", value: input.title },
+      { key: "任务分类", value: input.category || "自由任务" },
+      { key: "当前目标", value: input.objective },
+      { key: "推进过程", value: input.process.join("；") },
+      { key: "成功条件", value: input.successConditions.join("；") },
+      { key: "失败条件", value: input.failureConditions.join("；") },
     ],
   };
   input.state.miniGame = root;
+}
+
+/**
+ * 将当前任务写入任务面板运行态，复用小游戏面板展示任务信息。
+ *
+ * 用途：
+ * - 用户接任务后直接复用现有 miniGame 面板，不再额外造一套“任务面板”；
+ * - 但任务本身不拦截普通输入，只用面板展示当前任务状态，并通过 #退出 放弃任务。
+ */
+function setFreeTaskMiniGameState(input: {
+  state: JsonRecord;
+  blueprint: FreeChapterTaskBlueprint;
+  option: FreeChapterTaskOption;
+  eventIndex: number;
+}): void {
+  // ★ 对 blueprint.process 做初始化：第一个阶段标记为 [i]
+  const initializedProcess = initTaskProcessWithActive(input.blueprint.process);
+  applyTaskPanelState({
+    state: input.state,
+    title: input.blueprint.taskTitle,
+    category: scalarText(input.option.category) || "自由任务",
+    description: scalarText(input.option.description),
+    objective: input.blueprint.objective,
+    process: initializedProcess,
+    successConditions: input.blueprint.successConditions,
+    failureConditions: input.blueprint.failureConditions,
+    eventIndex: input.eventIndex,
+    narration: scalarText(input.blueprint.eventSummary),
+  });
+}
+
+/**
+ * 任务面板自愈：任务仍在进行、但 miniGame.session 不是 task（被插件/其他小游戏顶掉或被清空）时，
+ * 按 vars.activeFreeTask 重建任务面板。
+ *
+ * 为什么需要：
+ * - 任务面板与插件小游戏共用 state.miniGame.session 单槽位；
+ * - 进入插件时整个 session 被替换成 game_type="plugin"，插件退出时 clearMiniGameSession() 直接把
+ *   root.session 清成 {}，但 vars.activeFreeTask / player.activeTaskId 没有被清理；
+ * - 结果就是「后端一直在任务模式，前端却看不到任务面板」，用户无法看到目标与推进过程。
+ *
+ * @returns 是否真的重建了面板（true 表示本次修复了不一致状态）
+ */
+export function ensureFreeTaskMiniGameState(state: JsonRecord): boolean {
+  if (!isActiveFreeTaskDoing(state)) return false;
+  const activeTask = readActiveFreeTaskState(state);
+  const currentSession = asRecord(asRecord(state.miniGame).session);
+  if (scalarText(currentSession.game_type) === FREE_TASK_MINI_GAME_TYPE
+    && scalarText(currentSession.status) === "active") {
+    return false;
+  }
+  /**
+   * 插件小游戏正在跑时不要抢面板：
+   * 任务可能在插件局内被创建（#任务:xxx），此时抢掉面板会把玩家正在玩的插件局打断。
+   * 插件退出时 MiniGameController 会再调一次本函数恢复任务面板。
+   */
+  const currentGameType = scalarText(currentSession.game_type);
+  const currentStatus = scalarText(currentSession.status);
+  const pluginRunning = currentGameType === "plugin"
+    && ["preparing", "active", "settling", "suspended"].includes(currentStatus);
+  if (pluginRunning) {
+    console.log("[task-system] ensureFreeTaskMiniGameState 跳过：插件小游戏仍在运行", {
+      pluginId: scalarText(asRecord(currentSession.public_state).plugin_id) || null,
+      status: currentStatus,
+    });
+    return false;
+  }
+  const title = scalarText(activeTask.title);
+  const process = initTaskProcessWithActive(normalizeTaskProcess(activeTask.process));
+  applyTaskPanelState({
+    state,
+    title,
+    category: scalarText(activeTask.category) || "自由任务",
+    description: scalarText(activeTask.description),
+    objective: scalarText(activeTask.objective) || title,
+    process,
+    successConditions: Array.isArray(activeTask.successConditions)
+      ? (activeTask.successConditions as unknown[]).map((item) => scalarText(item)).filter(Boolean)
+      : [],
+    failureConditions: Array.isArray(activeTask.failureConditions)
+      ? (activeTask.failureConditions as unknown[]).map((item) => scalarText(item)).filter(Boolean)
+      : [],
+    eventIndex: Number(activeTask.eventIndex || 0) || 0,
+    narration: `@旁白：任务【${title}】进行中。`,
+  });
+  console.log("[task-system] ensureFreeTaskMiniGameState 已重建任务面板", {
+    title,
+    previousGameType: scalarText(currentSession.game_type) || null,
+    processCount: process.length,
+  });
+  return true;
 }
 
 /**
@@ -618,9 +790,17 @@ function collectRecentFreeChapterTaskOptions(
  *
  * 用途：
  * - 优先识别纯数字输入 `1/2/3`；
- * - 再回退到任务标题、分类名、描述片段匹配，兼容用户直接点整句任务名。
+ * - 再回退到「完整任务名 / 完整分类名」匹配，兼容用户直接点整句任务名。
+ *
+ * ★ 为什么收紧匹配：
+ *   旧实现还有两条极其宽松的规则 —— 分类名被包含（`normalizedNeedle.includes(category)`）
+ *   和描述前 12 个字被包含（`description.slice(0,12)`）。
+ *   结果任何一句含「自由任务」「探索类」这类词的普通发言都会被当成"领取任务"，
+ *   在用户完全无感知的情况下静默进入任务模式（本次线上问题的直接诱因之一）。
+ *   现在要求：要么是纯序号，要么输入里完整包含任务名/分类名，且长度足够（≥4 字），
+ *   这样只有用户真的在点任务时才会命中。
  */
-function resolveSelectedFreeChapterTask(
+export function resolveSelectedFreeChapterTask(
   playerMessage: string,
   options: FreeChapterTaskOption[],
 ): FreeChapterTaskOption | null {
@@ -632,18 +812,22 @@ function resolveSelectedFreeChapterTask(
     return options.find((item) => item.index === index) || null;
   }
   const normalizedNeedle = normalizeSelectionText(normalizedMessage);
-  if (!normalizedNeedle) return null;
+  // 太短的输入（"好的""去吧""继续"）一律不当作选任务，避免误进入任务模式
+  if (normalizedNeedle.length < 4) return null;
   return options.find((item) => {
-    const rawLine = normalizeSelectionText(item.rawLine);
-    const category = normalizeSelectionText(item.category);
-    const description = normalizeSelectionText(item.description);
     const title = normalizeSelectionText(buildTaskTitle(item));
-    return (
-      rawLine.includes(normalizedNeedle)
-      || title.includes(normalizedNeedle)
-      || (category && normalizedNeedle.includes(category))
-      || (description && normalizedNeedle.includes(description.slice(0, Math.min(description.length, 12))))
-    );
+    const description = normalizeSelectionText(item.description);
+    const category = normalizeSelectionText(item.category);
+    // 命中条件一：用户输入里完整出现了任务名，或（输入足够长时）输入是任务名的一部分
+    const hitByTitle = title.length >= 2
+      && (normalizedNeedle.includes(title) || (normalizedNeedle.length >= 6 && title.includes(normalizedNeedle)));
+    // 命中条件二：用户输入完整出现了任务描述，或（输入足够长时）输入是描述的一部分
+    const hitByDesc = description.length >= 6
+      && (normalizedNeedle.includes(description)
+        || (normalizedNeedle.length >= 6 && description.includes(normalizedNeedle)));
+    // 命中条件三：用户输入的整句恰好就是分类名（如只发"历练类"），不做「包含」匹配
+    const hitByCategory = category.length >= 3 && normalizedNeedle === category;
+    return hitByTitle || hitByDesc || hitByCategory;
   }) || null;
 }
 
@@ -925,7 +1109,7 @@ async function evaluateFreeTaskResolutionByAi(input: {
       ].filter(Boolean).join("\n");
       const wbRows = await u.db("t_worldBook").where({ worldId: wId }).select("*");
       const wbEntries = normalizeWorldBookOutput(wbRows);
-      worldKnowledge = buildWorldKnowledgeText(wbEntries, scanText, GLOBAL_WORLD_BOOK_TOKEN_BUDGET, "free_task_resolution");
+      worldKnowledge = buildWorldKnowledgeText(wbEntries, scanText, TASK_CHAIN_WORLD_BOOK_TOKEN_BUDGET, "free_task_resolution");
     } catch (e) {
       console.warn("[free_task_resolution] 世界书加载失败", e);
     }
@@ -1079,7 +1263,7 @@ async function generateFreeChapterTaskBlueprintByAi(input: {
       ].filter(Boolean).join("\n");
       const wbRows = await u.db("t_worldBook").where({ worldId: wId2 }).select("*");
       const wbEntries = normalizeWorldBookOutput(wbRows);
-      worldKnowledge = buildWorldKnowledgeText(wbEntries, scanText, GLOBAL_WORLD_BOOK_TOKEN_BUDGET, "free_task_blueprint");
+      worldKnowledge = buildWorldKnowledgeText(wbEntries, scanText, TASK_CHAIN_WORLD_BOOK_TOKEN_BUDGET, "free_task_blueprint");
     } catch (e) {
       console.warn("[free_task_blueprint] 世界书加载失败", e);
     }
@@ -1187,7 +1371,13 @@ function applyFreeChapterTaskBlueprintToState(input: {
     outline.phases.length + 1,
     Number(currentProgress.eventIndex || currentEvent.index || 1) + 1,
   );
-  const eventSummary = scalarText(input.blueprint.eventSummary) || `@旁白：任务【${input.blueprint.taskTitle}】已开启。`;
+  // ★ 任务开启提示必须显式说明"已进入任务模式 + 如何退出"。
+  //   旧实现只有「任务【X】已开启」，用户完全感知不到自己已经进入任务模式，
+  //   也不知道 #退出 可以放弃，只能被面板/编排牵着走（本次线上问题的抱怨点之一）。
+  const baseEventSummary = scalarText(input.blueprint.eventSummary) || `@旁白：任务【${input.blueprint.taskTitle}】已开启。`;
+  const eventSummary = baseEventSummary.includes("#退出")
+    ? baseEventSummary
+    : `${baseEventSummary}（已进入任务模式：输入 #退出 可放弃当前任务）`;
   const eventFacts = input.blueprint.eventFacts.length
     ? input.blueprint.eventFacts
     : [
@@ -1361,11 +1551,13 @@ export function abandonActiveFreeChapterTaskEvent(state: JsonRecord): JsonRecord
     updateTime: nowTs(),
   });
   const vars = asRecord(state.vars);
-  vars.activeFreeTask = {
-    ...activeTask,
-    status: "aborted",
-    updateTime: nowTs(),
-  };
+  /**
+   * ★ 放弃后必须真正把 vars.activeFreeTask 删掉（而不是只把 status 改成 aborted）。
+   *   任务模式判定已经改为只看 status==="doing"；但历史会话里若残留 status="aborted" 的对象，
+   *   老代码仍会把它当任务态继续跑 Intent→Progress→Completion→Director 四连，任务永远退不出去。
+   *   这里直接删除，放弃记录仍保留在事件事实/记忆/taskList 里，不会丢信息。
+   */
+  delete vars.activeFreeTask;
   state.vars = vars;
   updateImmediateTaskMemoryState({
     state,
@@ -1504,15 +1696,19 @@ export async function maybeResolveActiveFreeChapterTaskEvent(input: {
     memoryFacts: resolvedFacts,
     updateTime: nowTs(),
   });
+  // ★ 任务结算（完成/失败）后同样必须清掉 vars.activeFreeTask 与参数卡 activeTaskId，
+  //   否则任务模式判定会一直为真，任务链在任务已结束后继续空转（同时前端任务面板已关闭）。
   const vars = asRecord(input.state.vars);
-  vars.activeFreeTask = {
-    ...activeTask,
-    status: decision === "success" ? "completed" : "failed",
-    reward: resultReward.reward,
-    resolvedBy: playerMessage,
-    updateTime: nowTs(),
-  };
+  delete vars.activeFreeTask;
   input.state.vars = vars;
+  const cardForResolve = ensurePlayerParameterCard(input.state);
+  const resolvedTaskId = scalarText(cardForResolve.activeTaskId);
+  if (resolvedTaskId) {
+    updateTaskListEntryStatus(input.state, resolvedTaskId, decision === "success" ? "completed" : "failed");
+  }
+  delete cardForResolve.activeTaskId;
+  delete cardForResolve.activeTaskTitle;
+  delete cardForResolve.activeTaskCategory;
   updateImmediateTaskMemoryState({
     state: input.state,
     summary: decision === "success"

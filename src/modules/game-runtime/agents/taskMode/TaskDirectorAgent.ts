@@ -29,13 +29,14 @@ const FALLBACK_SYSTEM = `你是任务剧情编排师。输出严格JSON。
 # 输出（严格 JSON，不要 markdown 围栏）
 {"speaker":"角色名","motive":"为什么这个角色在本轮说话","taskType":"类型","direction":"推进方向（一句话）","expectedResult":"期望玩家状态"}
 
-speaker 只允许：NPC列表中的某个 name / 旁白 / 任务系统`;
+speaker 只允许：角色列表中的某个 name（含 roleType=player 的「用户」）/ 旁白 / 任务系统
+注意：speaker 选「用户」（roleType=player）表示本轮把发言权交回玩家，由玩家自己决定下一步行动；不要滥用，只在确实需要玩家决策时使用。`;
 
 export type TaskType = "opening" | "rule" | "status" | "advance" | "finished" | "failed";
 
 export interface DirectorResult {
   speaker: string;
-  speakerRole: "npc" | "narrator" | "system";
+  speakerRole: "npc" | "narrator" | "system" | "player";
   motive: string;
   taskType: TaskType;
   direction: string;
@@ -57,13 +58,22 @@ const SPEAKER_MAP: Record<string, "npc" | "narrator" | "system"> = {
   "任务系统": "system",
 };
 
+/**
+ * 判定 speaker 对应的角色类型。
+ *
+ * 为什么要带 player：任务模式角色列表里现在包含「用户」（roleType=player），
+ * 编排师可以主动把发言权交回玩家。旧实现没有 player 分支，
+ * 选到用户时会被兜底成 "npc"，导致系统拿玩家的名字去生成 NPC 台词。
+ */
 function resolveSpeakerRole(
   speaker: string,
-  npcList: Array<{ name: string }>,
-): "npc" | "narrator" | "system" {
+  npcList: Array<{ name: string; roleType?: string }>,
+): "npc" | "narrator" | "system" | "player" {
   if (SPEAKER_MAP[speaker]) return SPEAKER_MAP[speaker];
-  // 命中 NPC 列表 → npc
-  if (npcList.some(n => n.name === speaker)) return "npc";
+  const matched = npcList.find(n => n.name === speaker);
+  if (matched) {
+    return String(matched.roleType || "").toLowerCase() === "player" ? "player" : "npc";
+  }
   // 兜底当作 NPC（避免错误降级为旁白）
   return speaker ? "npc" : "narrator";
 }
@@ -176,9 +186,11 @@ function fallbackDirector(
   level: ProgressLevel,
   npcList: Array<{ name: string; roleType?: string }>,
 ): DirectorResult {
-  // 优先选 NPC（避免老让旁白/系统说话）
-  if (npcList.length > 0) {
-    const npc = npcList[0];
+  // 优先选 NPC（避免老让旁白/系统说话）；★ 必须排除 roleType=player，
+  // 否则角色列表第一项就是用户本人，兜底会把发言权永远交回玩家，任务完全推不动。
+  const npcCandidates = npcList.filter(n => String(n.roleType || "").toLowerCase() !== "player");
+  if (npcCandidates.length > 0) {
+    const npc = npcCandidates[0];
     return {
       speaker: npc.name,
       speakerRole: "npc",

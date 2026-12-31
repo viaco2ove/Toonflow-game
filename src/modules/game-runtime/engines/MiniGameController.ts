@@ -21,7 +21,7 @@ import { scanPluginCommands, findPluginByCommand, executePluginAction, getAllPlu
 import { getPluginDir, loadPluginManifestFromFile } from "@/lib/pluginRegistry";
 import { applyFieldSurvivalWriteback } from "@/lib/pluginWriteback";
 import { removePluginData } from "@/lib/plugins/PluginSessionDataService";
-import { abandonActiveFreeChapterTaskEvent, createTaskFromUserRequest } from "@/modules/game-runtime/services/FreeChapterTaskService";
+import { abandonActiveFreeChapterTaskEvent, createTaskFromUserRequest, ensureFreeTaskMiniGameState, isActiveFreeTaskDoing, readActiveFreeTaskState } from "@/modules/game-runtime/services/FreeChapterTaskService";
 import { analyzeIntent, analyzeIntentWithAiFallback, type IntentResult } from "@/modules/game-runtime/agents/intentAnalyzer";
 import { resolveIntentAnalysisTiming } from "@/modules/game-runtime/services/agentRuntimeParams";
 import {GLOBAL_WORLD_BOOK_TOKEN_BUDGET} from "@/constants/gobal.const";
@@ -281,6 +281,12 @@ function readActiveTaskIdFromState(state: JsonRecord): string | null {
 
 /**
  * 读取当前活跃任务的完整状态（供 TaskModeOrchestrator 使用）
+ *
+ * ★ 两个必须做的健壮性处理：
+ * 1) status 必须是 "doing"：历史会话里任务结束后 vars.activeFreeTask 可能残留（status=completed/aborted），
+ *    只看 title 会让「任务已结束」的会话继续被当成任务模式，任务链无限空转；
+ * 2) process 归一成数组：process 曾被 AI 的 processItem 写成一整段字符串，
+ *    Array.isArray 判定失败后任务链每轮都认为"推进过程为空"，于是每轮重建阶段、上下文反复膨胀。
  */
 export function readActiveTaskStateFromState(state: JsonRecord): {
   title?: string;
@@ -289,28 +295,49 @@ export function readActiveTaskStateFromState(state: JsonRecord): {
 } | null {
   const vars = asRecord(state.vars);
   const activeFreeTask = asRecord(vars.activeFreeTask);
-  if (!scalarText(activeFreeTask.title)) {
-    // 兜底：从 player.parameterCardJson.executing_task 读
-    const card = asRecord(asRecord(state.player).parameterCardJson);
-    const exec = asRecord(card.executing_task);
-    if (scalarText(exec.title)) {
-      return {
-        title: scalarText(exec.title),
-        objective: scalarText(exec.objective),
-        process: Array.isArray(exec.process) ? (exec.process as unknown[]).map(p => String(p || "")) : [],
-      };
-    }
-    return null;
+  const status = scalarText(activeFreeTask.status);
+  if (scalarText(activeFreeTask.title) && (!status || status === "doing")) {
+    return {
+      title: scalarText(activeFreeTask.title),
+      objective: scalarText(activeFreeTask.objective),
+      process: normalizeTaskProcessValue(activeFreeTask.process),
+    };
   }
-  return {
-    title: scalarText(activeFreeTask.title),
-    objective: scalarText(activeFreeTask.objective),
-    process: Array.isArray(activeFreeTask.process) ? (activeFreeTask.process as unknown[]).map(p => String(p || "")) : [],
-  };
+  // 兜底：从 player.parameterCardJson.executing_task 读（仅在 vars 没有活跃任务时才用，
+  // 且要求 activeTaskId 存在，避免任务结束后参数卡残留导致误判）
+  const card = asRecord(asRecord(state.player).parameterCardJson);
+  const exec = asRecord(card.executing_task);
+  if (scalarText(card.activeTaskId) && scalarText(exec.title)) {
+    return {
+      title: scalarText(exec.title),
+      objective: scalarText(exec.objective),
+      process: normalizeTaskProcessValue(exec.process),
+    };
+  }
+  return null;
+}
+
+/**
+ * 把任务推进过程（数组或历史遗留的字符串）统一成数组。
+ *
+ * 用途：老会话的 process 可能是 "；" 连接的一整段文字，读侧必须能归一，否则判定链路会以为推进过程为空；
+ *       同时保留每段开头的 [i]/[s] 标记（判定与面板靠它区分"进行中/已完成"）。
+ */
+function normalizeTaskProcessValue(input: unknown): string[] {
+  if (Array.isArray(input)) return input.map((item) => scalarText(item)).filter(Boolean);
+  const text = scalarText(input);
+  if (!text) return [];
+  return text
+    .split(/[；;\n]+/u)
+    .map((item) => scalarText(item))
+    .filter(Boolean);
 }
 
 /**
  * 收集任务可用的 NPC 列表（供 TaskDirectorAgent 使用）
+ *
+ * ★ 必须包含「用户」自己：任务模式下编排师需要知道玩家可以承担什么行动，
+ *   角色列表里永远没有 player 会导致编排只会让 NPC 说话、把用户排除在剧情之外。
  */
 export function collectNpcListForTask(input: MiniGameControllerInput): Array<{
   id: string;
@@ -319,9 +346,19 @@ export function collectNpcListForTask(input: MiniGameControllerInput): Array<{
   card?: string;
 }> {
   const world = input.world;
+  const state = asRecord(input.state);
   const npcs: Array<{ id: string; name: string; roleType?: string; card?: string }> = [];
   const settings = asRecord(world?.settings);
   const settingRoles = Array.isArray(settings.roles) ? settings.roles as any[] : [];
+  // 1) 用户本人：从 state.player 取，作为 roleType=player 的第一项
+  const playerRecord = asRecord(state.player);
+  const playerName = scalarText(playerRecord.name) || "用户";
+  npcs.push({
+    id: scalarText(playerRecord.id) || "player",
+    name: playerName,
+    roleType: "player",
+    card: buildCompactRoleCardText(asRecord(playerRecord.parameterCardJson)) || "玩家扮演的角色",
+  });
   for (const role of settingRoles) {
     const roleRec = asRecord(role);
     const roleType = scalarText(roleRec.roleType) || "npc";
@@ -330,9 +367,33 @@ export function collectNpcListForTask(input: MiniGameControllerInput): Array<{
     const name = scalarText(roleRec.name);
     if (!name) continue;
     const card = scalarText(roleRec.description) || JSON.stringify(roleRec.parameterCardJson || {});
-    npcs.push({ id, name, roleType, card: card.slice(0, 600) });
+    npcs.push({ id, name, roleType, card: card.slice(0, 400) });
   }
   return npcs;
+}
+
+/**
+ * 把参数卡压成一行紧凑的角色描述。
+ *
+ * 用途：
+ * - 任务链一轮会多次调用模型，完整 JSON.stringify 参数卡（含 raw_setting 等大字段）会重复占满上下文；
+ * - 只保留判定真正需要的字段：姓名/性别/等级/性格/当前行为，单条控制在 160 字以内。
+ */
+function buildCompactRoleCardText(card: Record<string, any>): string {
+  if (!card || typeof card !== "object") return "";
+  const name = scalarText(card.name || card.role_name);
+  const gender = scalarText(card.gender);
+  const level = scalarText(card.level);
+  const personality = scalarText(card.personality).slice(0, 40);
+  const action = scalarText(card.current_action || card.currentAction || card.action).slice(0, 60);
+  const parts = [
+    name,
+    gender ? `性别:${gender}` : "",
+    level ? `等级:${level}` : "",
+    personality ? `性格:${personality}` : "",
+    action ? `当前行为:${action}` : "",
+  ].filter(Boolean);
+  return parts.join(" | ").slice(0, 160);
 }
 
 /**
@@ -6489,7 +6550,9 @@ export async function handleMiniGameTurn(input: MiniGameControllerInput): Promis
   // 关键：仅在「无活跃小游戏 + 用户没在任务中」时才跑 AI 分类
   // 否则用户在任务模式下的正常发言（"开始吧"、"先去哪里"）会被误判为新意图
   const activeTaskIdForGate = readActiveTaskIdFromState(state);
-  const hasActiveTask = !!activeTaskIdForGate;
+  // ★ 任务态判定要同时看 vars.activeFreeTask（status=doing），
+  //   否则参数卡 activeTaskId 与 vars 不一致时，任务中的正常发言会被当成新意图去分类。
+  const hasActiveTask = !!activeTaskIdForGate || isActiveFreeTaskDoing(state);
   if (!hasActiveGame && !hasActiveTask) {
     // ★ 快路径：跳过标记 "." 或超短消息(≤2字且不以 # 开头)直接判定为 normal_dialog，
     //   避免对无实质内容的消息白白浪费一次 AI 意图分类调用（~3-5s）。
@@ -6671,6 +6734,14 @@ export async function handleMiniGameTurn(input: MiniGameControllerInput): Promis
     // 否则后端虽然判断“当前没有进行中的小游戏”，前端仍可能继续拿着旧 miniGame 状态挂面板。
     if (isForceQuitMiniGameCommand(input.playerMessage)) {
       clearMiniGameCatalog(state);
+      /**
+       * ★ 任务进行中但任务面板已丢失（被插件顶掉 / 被清空）时，用户输入 #退出 必须能放弃任务。
+       *   旧实现在这里只清小游戏残留并回「当前没有进行中的小游戏」，
+       *   vars.activeFreeTask 没被清理 → 后端继续任务模式，用户根本无法退出任务。
+       */
+      const abandonedTaskOnBlankPanel = isActiveFreeTaskDoing(state)
+        ? abandonActiveFreeChapterTaskEvent(state)
+        : null;
       clearMiniGameSession(root);
       // 已经显式退出过小游戏后，后续普通文本只能回到主线，
       // 只有再次显式输入 #钓鱼 / #战斗 / 目录选择时才允许重新进入。
@@ -6682,7 +6753,9 @@ export async function handleMiniGameTurn(input: MiniGameControllerInput): Promis
           role: scalarText(input.world?.narratorRole?.name) || "旁白",
           roleType: "narrator",
           eventType: "on_mini_game_abort",
-          content: "当前没有进行中的小游戏。若要进入小游戏，请输入 #+小游戏名称，如 #钓鱼。",
+          content: abandonedTaskOnBlankPanel
+            ? `你已放弃任务【${scalarText(abandonedTaskOnBlankPanel.title) || "当前任务"}】，当前可继续回到主线剧情。`
+            : "当前没有进行中的小游戏。若要进入小游戏，请输入 #+小游戏名称，如 #钓鱼。",
           meta: { miniGameCatalog: asRecord(state.miniGameCatalog) },
         },
       };
@@ -6728,6 +6801,34 @@ export async function handleMiniGameTurn(input: MiniGameControllerInput): Promis
     if (!detected) return null;
     const rulebook = RULEBOOKS[detected.gameType];
     if (!rulebook) return null;
+    /**
+     * ★ 任务模式与插件小游戏互斥。
+     *
+     * 任务面板与插件小游戏共用 state.miniGame.session 这一个槽位：
+     * 插件开局会把 session 整体替换成 game_type="plugin"，任务面板当场消失；
+     * 插件退出时 clearMiniGameSession() 又把 session 清空，而 vars.activeFreeTask / activeTaskId 还在，
+     * 于是出现「后端一直在任务模式、前端没有任务面板」的分裂状态。
+     * 这里直接拦住：任务进行中不允许再开插件小游戏，并明确告诉用户怎么退出任务。
+     */
+    if (detected.gameType === "plugin" && isActiveFreeTaskDoing(state)) {
+      const activeTaskTitle = scalarText(readActiveFreeTaskState(state).title) || "当前任务";
+      const blockedNarration = `当前正在执行任务【${activeTaskTitle}】，任务面板与小游戏面板共用同一块区域，不能同时开启插件小游戏。\n继续任务行动可直接输入；若要先玩插件小游戏，请输入 #退出 放弃当前任务。`;
+      console.log("[story:mini_game:task] 任务进行中，拒绝开启插件小游戏", {
+        pluginId: (detected as any).pluginId,
+        activeTaskTitle,
+      });
+      return {
+        intercepted: true,
+        runtime: root,
+        message: {
+          role: scalarText(input.world?.narratorRole?.name) || "旁白",
+          roleType: "narrator",
+          eventType: "on_mini_game_blocked",
+          content: blockedNarration,
+          meta: buildMiniGameMeta(root),
+        },
+      };
+    }
     // 只有显式标签或目录选择真正进入小游戏时，才解除退出后的被动重进抑制。
     clearPassiveMiniGameReentrySuppression(root);
     clearMiniGameCatalog(state);
@@ -6991,6 +7092,18 @@ export async function handleMiniGameTurn(input: MiniGameControllerInput): Promis
     // 先取出 plugin_id（clearMiniGameSession 会清空 root.session，之后就读不到了）
     const exitingPluginId = scalarText(asRecord(activeSession.public_state).plugin_id);
     clearMiniGameSession(root);
+    /**
+     * ★ 退出插件/小游戏后自愈任务面板。
+     *   任务面板与插件小游戏共用 state.miniGame.session，退出时 clearMiniGameSession 会把 session 清空；
+     *   若任务仍在进行（vars.activeFreeTask.status==="doing"），必须立刻按任务状态重建面板，
+     *   否则会出现「后端任务模式还在跑、前端却没有任何任务面板」的分裂状态。
+     */
+    const restoredTaskPanel = ensureFreeTaskMiniGameState(state);
+    if (restoredTaskPanel) {
+      console.log("[story:mini_game:task] 小游戏退出后已恢复任务面板", {
+        sessionId: input.sessionId,
+      });
+    }
     // 退出后进入主线阶段，只允许显式 #小游戏 / #钓鱼 这类命令重新进入，禁止被动再次命中。
     suppressPassiveMiniGameReentry(root);
     // ★ 同步清空插件数据表里的 plugin_state：否则 /plugin/tick 的 heal 守卫会把它当成

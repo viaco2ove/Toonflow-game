@@ -365,7 +365,10 @@ export async function evaluateTaskProgress(
     intent.confidence,
     intent.reasoning,
     task?.objective || "无",
-    phases.map(p => parsePhase(p).text).join("→"),
+    // ★ 必须把 [i]/[s]/[f]/[] 标记原样传给模型。
+    //   旧实现用 parsePhase(p).text 只传纯文本，模型看不到"哪一步在进行中"，
+    //   只能瞎猜 phaseIndex，推进判定经常标错阶段甚至每次重编阶段。
+    phases.length ? phases.join("\n") : "（推进过程为空，请根据任务目标自行补充阶段）",
     hist,
     message,
     userId,

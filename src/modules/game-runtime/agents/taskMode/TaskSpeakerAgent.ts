@@ -22,7 +22,12 @@ const FALLBACK_SYSTEM = `你是任务角色发言器。生成符合角色的台�
 
 export interface SpeakerResult {
   speaker: string;
-  speakerRole: "npc" | "narrator" | "system";
+  /**
+   * ★ 允许 player：任务编排师可以把发言权交回玩家（speakerRole="player"）。
+   *   真正交回玩家时不会走到本 Agent（上游直接返回等待输入计划），
+   *   这里保留 player 只是为了类型对齐，避免上游传下来就编译失败。
+   */
+  speakerRole: "npc" | "narrator" | "system" | "player";
   content: string;
   tone?: string;
   emotion?: string;
